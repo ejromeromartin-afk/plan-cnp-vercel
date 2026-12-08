@@ -1,0 +1,3206 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  BookOpen,
+  Brain,
+  CalendarCheck,
+  CheckCircle2,
+  Clock,
+  Database,
+  FileCheck2,
+  FileText,
+  FolderInput,
+  FolderOpen,
+  Loader2,
+  Play,
+  RefreshCw,
+  Search,
+  Send,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { computeGeneralSimulacroStats } from '../utils/studyStats';
+import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
+import { invalidateDriveAccessToken } from '../lib/firebase';
+import { fetchTemarioEdupolPdfs, type DriveFolderOption } from '../lib/googleDrive';
+import {
+  blobToBase64,
+  clearSavedLocalPdfs,
+  getLocalPdfBlob,
+  importLocalPdfFolder,
+  loadSavedLocalPdfs,
+  removeLocalPdfById,
+} from '../lib/localPdfLibrary';
+import {
+  CURRENT_AUDIT_VERSION,
+  type ActiveStudyQuiz,
+  type DriveTemarioIndex,
+  type StudyBlockId,
+  type StudyHistoryRecord,
+  type StudyMode,
+  type StudyQuestion,
+  type StudyQuizConfig,
+  type StudyScope,
+  type StudyStateData,
+  type StudyTimerMode,
+} from '../types/study';
+import type { WeeklyScheduleData } from '../types/schedule';
+import type { DayKey } from '../types/training';
+import {
+  extractTextFromPdfFile,
+  preparePdfForMultimodalAi,
+} from '../lib/pdfTextExtractor';
+import {
+  resolveFallbackTema,
+  type BankPdfImportMode,
+} from '../utils/bankPdfImport';
+import {
+  formatDraftFechaAnalisis,
+  parseDraftPreguntasJson,
+  type ExternalExamDraft,
+} from '../utils/examDraftInbox';
+import {
+  buildStagedImportItems,
+  preCleanCandidateQuestion,
+  type AuditedImportItemPayload,
+  type PreCleanedCandidate,
+  type StagedImportQuestion,
+} from '../utils/importAuditPipeline';
+import { parseTestQuestionsFromPdfText } from '../utils/localBankPdfParser';
+import {
+  buildDriveTemarioIndex,
+  driveTemarioIndexToPdfFiles,
+  formatDriveSyncStatus,
+  shouldRunDriveAutoSync,
+} from '../utils/driveTemarioSync';
+import {
+  buildTemaToDriveMap,
+  filterTemarioPdfs,
+  type DrivePdfFile,
+} from '../utils/driveTopicMatcher';
+import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
+import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
+import {
+  buildStudyQuizQuestions,
+  evaluateStudyQuiz,
+  removeQuestionFromActiveQuiz,
+} from '../utils/studyEngine';
+import { getCorrectOptionIndex } from '../utils/studyQuestionV2';
+import {
+  buildForgettingCurveDataset,
+  type TopicTouchMap,
+  type TopicTouchSource,
+} from '../utils/forgettingCurve';
+import { resolveTodayStudyPlan } from '../utils/todayStudyPlan';
+import { getDayKeyFromDate, getTodayISO } from '../utils/trainingMath';
+import { StudyBankView } from './StudyBankView';
+import {
+  StudyDriveSyncPanel,
+  type GeneratedQuestionDraft,
+} from './StudyDriveSyncPanel';
+import { StudyForgettingCurveCard } from './StudyForgettingCurveCard';
+import { StudyPaperSimulacroCard } from './StudyPaperSimulacroCard';
+import {
+  StudyPdfDualUploader,
+  type BankPdfImportProgress,
+  type BankPdfImportSummary,
+} from './StudyPdfDualUploader';
+import { StudyImportStagingModal } from './StudyImportStagingModal';
+import { StudyPdfViewerModal } from './StudyPdfViewerModal';
+import { StudyPsicosView } from './StudyPsicosView';
+import { StudyQuestionEditModal } from './StudyQuestionEditModal';
+import { StudyQuizView } from './StudyQuizView';
+import { TodayTestConfigModal } from './TodayTestConfigModal';
+import type { PsicoHistoryRecord } from '../data/psicosData';
+
+type StudySubTab = 'test' | 'psicos' | 'banco' | 'temario' | 'stats';
+
+interface StudyWorkspaceProps {
+  studyState: StudyStateData;
+  allQuestions: StudyQuestion[];
+  customQuestions: StudyQuestion[];
+  history: StudyHistoryRecord[];
+  weeklySchedule: WeeklyScheduleData;
+  customTopics: Partial<Record<DayKey, number>>;
+  topicTouchMap: TopicTouchMap;
+  onRecordTopicTouches: (
+    topicNums: number[],
+    source: TopicTouchSource,
+    accuracy?: number
+  ) => void;
+  onToggleTopicRead: (temaNum: number, source?: TopicTouchSource) => boolean;
+  onSaveDriveTemarioIndex: (index: DriveTemarioIndex | null) => void;
+  driveSyncNonce: number;
+  onResetTopicTouches: () => void;
+  onSelectDailyTopic: (dayKey: DayKey, topicNum: number) => void;
+  onSetCutoff: (val: number) => void;
+  onConsumePrintableSimNumber: () => number;
+  onSetPrintableSimCounter: (nextLastUsed: number) => void;
+  onToggleFav: (id: string) => void;
+  onMarkDominated: (id: string) => void;
+  onRecordQuizCompletion: (params: {
+    record: StudyHistoryRecord;
+    wrongIds: string[];
+    correctIds: string[];
+  }) => Promise<void>;
+  onAddSingleQuestion: (
+    input: AddSingleQuestionInput
+  ) => Promise<{ added: boolean; duplicate?: boolean }>;
+  onAddGeneratedQuestionsBatch: (
+    items: Array<AddSingleQuestionInput | GeneratedQuestionDraft>
+  ) => Promise<{ added: number; duplicates: number }>;
+  onImportUniversalText: (
+    rawText: string,
+    sourceLabel?: string
+  ) => Promise<{ added: number; duplicates: number; skipped: number; restoredBackup: boolean }>;
+  onUpdateQuestion: (
+    updated: StudyQuestion
+  ) => Promise<{ ok: boolean; syncedToCloud: boolean; errorMessage?: string }>;
+  onBatchUpdateQuestions: (
+    updates: StudyQuestion[]
+  ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
+  onDeleteQuestion: (q: StudyQuestion) => Promise<void>;
+  onClearQuestionBank: () => Promise<{ deletedCount: number }>;
+  onApplyBankReaudit: (plan: {
+    updates: StudyQuestion[];
+    deleteIds: string[];
+  }) => Promise<{
+    ok: boolean;
+    updatedCount: number;
+    deletedCount: number;
+    syncedToCloud: boolean;
+    errorMessage?: string;
+  }>;
+  autoReaudit?: AutoBankReauditController;
+  onDeleteHistoryRecord: (id: string) => Promise<void>;
+  onBuildFullBackupPayload: () => Record<string, unknown>;
+  driveAccessToken: string | null;
+  authLoading: boolean;
+  processedDriveFiles: Record<string, { count: number; ts: number }>;
+  onMarkDriveFileProcessed: (fileId: string, addedCount: number) => void;
+  onConnectGoogleDrive: (forceConsent?: boolean) => Promise<string | null>;
+  onShareTopicRead?: (temaNum: number, temaTitle: string) => void;
+  onSharePsicoResult?: (record: PsicoHistoryRecord) => void;
+  pendingExamDrafts?: ExternalExamDraft[];
+  updatingDraftId?: string | null;
+  requestedDraftToReview?: ExternalExamDraft | null;
+  onClearRequestedDraft?: () => void;
+  onMarkExamDraftStatus?: (
+    draftId: string,
+    nextStatus: 'IMPORTADO' | 'DESCARTADO'
+  ) => Promise<boolean>;
+  onToast: (msg: string) => void;
+}
+
+export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
+  studyState,
+  allQuestions,
+  customQuestions,
+  history,
+  weeklySchedule,
+  customTopics,
+  topicTouchMap,
+  onRecordTopicTouches,
+  onToggleTopicRead,
+  onSaveDriveTemarioIndex,
+  driveSyncNonce,
+  onResetTopicTouches,
+  onSelectDailyTopic,
+  onSetCutoff,
+  onConsumePrintableSimNumber,
+  onSetPrintableSimCounter,
+  onToggleFav,
+  onMarkDominated,
+  onRecordQuizCompletion,
+  onAddSingleQuestion,
+  onAddGeneratedQuestionsBatch,
+  onImportUniversalText,
+  onUpdateQuestion,
+  onBatchUpdateQuestions,
+  onDeleteQuestion,
+  onClearQuestionBank,
+  onApplyBankReaudit,
+  autoReaudit,
+  onDeleteHistoryRecord,
+  onBuildFullBackupPayload,
+  driveAccessToken,
+  authLoading,
+  processedDriveFiles,
+  onMarkDriveFileProcessed,
+  onConnectGoogleDrive,
+  onShareTopicRead,
+  onSharePsicoResult,
+  pendingExamDrafts = [],
+  updatingDraftId = null,
+  requestedDraftToReview = null,
+  onClearRequestedDraft,
+  onMarkExamDraftStatus,
+  onToast,
+}) => {
+  const [subTab, setSubTab] = useState<StudySubTab>('test');
+  const [showTodayTestModal, setShowTodayTestModal] = useState(false);
+  const [editingQuizQuestion, setEditingQuizQuestion] = useState<StudyQuestion | null>(null);
+  const [activeQuiz, setActiveQuiz] = useState<ActiveStudyQuiz | null>(null);
+
+  // Google Drive TEMARIO EDUPOL state (hydrated immediately from Firestore/local driveTemarioIndex)
+  const [driveFiles, setDriveFiles] = useState<DrivePdfFile[]>(() =>
+    driveTemarioIndexToPdfFiles(studyState.driveTemarioIndex)
+  );
+  const [driveFolderId, setDriveFolderId] = useState<string | null>(() => {
+    if (studyState.driveTemarioIndex?.folderId) {
+      return studyState.driveTemarioIndex.folderId;
+    }
+    try {
+      return window.localStorage.getItem('plan_cnp_drive_folder_id');
+    } catch {
+      return null;
+    }
+  });
+  const [driveFolderName, setDriveFolderName] = useState<string | null>(() => {
+    if (studyState.driveTemarioIndex?.folderName) {
+      return studyState.driveTemarioIndex.folderName;
+    }
+    try {
+      return window.localStorage.getItem('plan_cnp_drive_folder_name') || 'TEMARIO EDUPOL';
+    } catch {
+      return 'TEMARIO EDUPOL';
+    }
+  });
+  const [driveLastSyncedAt, setDriveLastSyncedAt] = useState<string | null>(
+    () => studyState.driveTemarioIndex?.lastSyncedAt || null
+  );
+  const [driveTokenExpired, setDriveTokenExpired] = useState(false);
+  const driveLastSyncedAtRef = useRef<string | null>(driveLastSyncedAt);
+  driveLastSyncedAtRef.current = driveLastSyncedAt;
+  const driveSyncInFlightRef = useRef(false);
+  const [driveRootFolders, setDriveRootFolders] = useState<DriveFolderOption[]>([]);
+  const [driveScannedFoldersCount, setDriveScannedFoldersCount] = useState(0);
+  const [driveLoading, setDriveLoading] = useState(false);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveEnableUrl, setDriveEnableUrl] = useState<string | null>(null);
+  const [generatingFileId, setGeneratingFileId] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+    addedTotal: number;
+  } | null>(null);
+  const [viewingPdf, setViewingPdf] = useState<{
+    file: DrivePdfFile;
+    temaNum: number | null;
+    temaTitle: string;
+    directPdfBytes?: Uint8Array | null;
+  } | null>(null);
+  const pendingLocalTemaRef = useRef<{ num: number; title: string } | null>(null);
+
+  const recordTopicTouches = onRecordTopicTouches;
+
+  // Local TEMARIO EDUPOL state (zero-popup G:\Mi unidad\TEMARIO EDUPOL persisted in IndexedDB)
+  const [localPdfFiles, setLocalPdfFiles] = useState<DrivePdfFile[]>([]);
+  const [localFolderName, setLocalFolderName] = useState<string>('TEMARIO EDUPOL');
+  const [localImporting, setLocalImporting] = useState(false);
+  const localFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const localFolderInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Direct PDF -> Question Bank importer state (3-phase clean + BOE 2026 audit + Staging)
+  const [bankPdfImporting, setBankPdfImporting] = useState(false);
+  const [bankPdfProgress, setBankPdfProgress] = useState<BankPdfImportProgress | null>(null);
+  const [lastBankPdfImport, setLastBankPdfImport] = useState<BankPdfImportSummary | null>(null);
+  const [stagingSession, setStagingSession] = useState<{
+    draftId?: string;
+    items: StagedImportQuestion[];
+    fileNames: string[];
+    filesProcessed: number;
+    errors: number;
+    onAfterConfirm?: (addedCount: number) => Promise<void> | void;
+  } | null>(null);
+  const [stagingCommitting, setStagingCommitting] = useState(false);
+
+  const setLocalFolderInputNode = useCallback((el: HTMLInputElement | null) => {
+    localFolderInputRef.current = el;
+    if (el) {
+      el.setAttribute('webkitdirectory', '');
+      el.setAttribute('directory', '');
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void loadSavedLocalPdfs().then((res) => {
+      if (!active) return;
+      setLocalFolderName(res.folderName);
+      setLocalPdfFiles(res.pdfs);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Quiz configurator state
+  const [config, setConfig] = useState<StudyQuizConfig>({
+    scope: 'general',
+    bloque: 'A',
+    temas: [1],
+    count: 20,
+    mode: 'simulacro',
+    timerMode: 'oficial',
+    customMins: 30,
+  });
+  const [customCountMode, setCustomCountMode] = useState(false);
+  const [customCountInput, setCustomCountInput] = useState('15');
+  const [customCountError, setCustomCountError] = useState<string | null>(null);
+
+  // Temario filter
+  const [temarioSearch, setTemarioSearch] = useState('');
+  const [temarioBlock, setTemarioBlock] = useState<'ALL' | StudyBlockId>('ALL');
+
+  // Cutoff edit input
+  const [cutoffInput, setCutoffInput] = useState(String(studyState.cutoff));
+
+  useEffect(() => {
+    setCutoffInput(String(studyState.cutoff));
+  }, [studyState.cutoff]);
+
+  // Unified Temario PDF list combining Google Drive TEMARIO EDUPOL + local Temario PDFs (strictly excluding Question Bank / Test PDFs)
+  const availablePdfs = useMemo<DrivePdfFile[]>(() => {
+    const cleanDrive = filterTemarioPdfs(driveFiles).temario;
+    const cleanLocal = filterTemarioPdfs(localPdfFiles).temario;
+    if (cleanDrive.length === 0) return cleanLocal;
+    if (cleanLocal.length === 0) return cleanDrive;
+    const seenIds = new Set(cleanDrive.map((f) => f.id));
+    const seenNames = new Set(cleanDrive.map((f) => f.name.toLowerCase()));
+    const merged: DrivePdfFile[] = [...cleanDrive];
+    for (const lf of cleanLocal) {
+      if (!seenIds.has(lf.id) && !seenNames.has(lf.name.toLowerCase())) {
+        merged.push(lf);
+      }
+    }
+    return merged;
+  }, [driveFiles, localPdfFiles]);
+
+  const temaToDriveMap = useMemo(() => buildTemaToDriveMap(availablePdfs), [availablePdfs]);
+
+  const todayIso = getTodayISO();
+  const todayDayKey = getDayKeyFromDate(todayIso);
+  const todayStudyPlan = useMemo(
+    () =>
+      resolveTodayStudyPlan({
+        dayKey: todayDayKey,
+        todayIso,
+        weeklySchedule,
+        customTopics,
+      }),
+    [todayDayKey, todayIso, weeklySchedule, customTopics]
+  );
+
+  // Hydrate Drive Temario folder + mapped 1..45 PDFs immediately whenever Firestore/local index updates
+  useEffect(() => {
+    const idx = studyState.driveTemarioIndex;
+    if (!idx) return;
+    setDriveFolderId(idx.folderId);
+    setDriveFolderName(idx.folderName);
+    setDriveLastSyncedAt(idx.lastSyncedAt || null);
+    const hydrated = driveTemarioIndexToPdfFiles(idx);
+    if (hydrated.length > 0) {
+      setDriveFiles(hydrated);
+    }
+    try {
+      window.localStorage.setItem('plan_cnp_drive_folder_id', idx.folderId);
+      window.localStorage.setItem('plan_cnp_drive_folder_name', idx.folderName);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [studyState.driveTemarioIndex]);
+
+  useEffect(() => {
+    if (driveAccessToken) {
+      setDriveTokenExpired(false);
+    }
+  }, [driveAccessToken]);
+
+  const isTemaRead = useCallback(
+    (temaNum: number): boolean => {
+      const key = String(temaNum);
+      const explicit = studyState.readTopics?.[key];
+      if (typeof explicit === 'boolean') return explicit;
+      return false;
+    },
+    [studyState.readTopics]
+  );
+
+  const readTopicsCount = useMemo(
+    () => TEMARIO.filter((t) => isTemaRead(t.num)).length,
+    [isTemaRead]
+  );
+
+  const todayReadCount = useMemo(
+    () => todayStudyPlan.topicsForToday.filter((t) => isTemaRead(t.num)).length,
+    [todayStudyPlan.topicsForToday, isTemaRead]
+  );
+
+  const handleToggleTopicReadUi = useCallback(
+    (
+      temaNum: number,
+      temaTitle: string,
+      source: TopicTouchSource = 'tema_leido',
+      opts?: { shareWithRaul?: boolean; closePdfOnMark?: boolean }
+    ) => {
+      const nowRead = onToggleTopicRead(temaNum, source);
+      if (nowRead) {
+        if (opts?.shareWithRaul) {
+          onShareTopicRead?.(temaNum, temaTitle);
+        }
+        onToast(`Tema ${temaNum} marcado como leído y añadido a la Curva del Olvido`);
+        if (opts?.closePdfOnMark) {
+          setViewingPdf(null);
+        }
+      } else {
+        onToast(`Tema ${temaNum} desmarcado como leído`);
+      }
+    },
+    [onToggleTopicRead, onShareTopicRead, onToast]
+  );
+
+  const refreshDrivePdfs = useCallback(
+    async (
+      tokenOverride?: string | null,
+      folderOverride?: { id: string | null; name: string },
+      options?: { force?: boolean; silent?: boolean }
+    ) => {
+      const token = tokenOverride ?? driveAccessToken;
+      if (!token) return [];
+      if (driveSyncInFlightRef.current) return [];
+      const force = Boolean(options?.force);
+      const silent = Boolean(options?.silent);
+      if (
+        !force &&
+        folderOverride === undefined &&
+        !shouldRunDriveAutoSync({ lastSyncedAtIso: driveLastSyncedAtRef.current })
+      ) {
+        return [];
+      }
+      const targetId = folderOverride !== undefined ? folderOverride.id : driveFolderId;
+      const targetName =
+        folderOverride !== undefined
+          ? folderOverride.name
+          : driveFolderName || 'TEMARIO EDUPOL';
+
+      driveSyncInFlightRef.current = true;
+      setDriveLoading(true);
+      if (!silent) {
+        setDriveError(null);
+        setDriveEnableUrl(null);
+      }
+      try {
+        const res = await fetchTemarioEdupolPdfs(token, targetName, targetId);
+        setDriveTokenExpired(false);
+        setDriveError(null);
+        setDriveEnableUrl(null);
+        setDriveRootFolders(res.rootFolders);
+        setDriveScannedFoldersCount(res.scannedFoldersCount);
+        if (res.folderId) {
+          const syncedAtIso = new Date().toISOString();
+          setDriveFiles(res.pdfs);
+          setDriveFolderId(res.folderId);
+          setDriveFolderName(res.folderName);
+          setDriveLastSyncedAt(syncedAtIso);
+          try {
+            window.localStorage.setItem('plan_cnp_drive_folder_id', res.folderId);
+            window.localStorage.setItem('plan_cnp_drive_folder_name', res.folderName);
+          } catch {
+            // Ignore storage restrictions
+          }
+          const nextIndex = buildDriveTemarioIndex({
+            folderId: res.folderId,
+            folderName: res.folderName,
+            pdfs: res.pdfs,
+            syncedAtIso,
+          });
+          onSaveDriveTemarioIndex(nextIndex);
+        }
+
+        if (!res.folderId && !silent) {
+          setDriveError(
+            res.rootFolders.length > 0
+              ? `No se detectó automáticamente "TEMARIO EDUPOL" en Mi unidad (${res.rootFolders.length} carpetas visibles). Selecciónala manualmente arriba en Banco.`
+              : 'No se encontró la carpeta "TEMARIO EDUPOL" en Mi unidad. Pulsa «Reconectar» y acepta el permiso de lectura de Google Drive.'
+          );
+        } else if (res.folderId && res.pdfs.length === 0 && !silent) {
+          setDriveError(
+            `Se abrió "Mi unidad / ${res.folderName}" (${res.scannedFoldersCount} subcarpetas revisadas), pero no se detectaron archivos .pdf dentro. Si están en otra carpeta, cámbiala arriba o pulsa Reconectar.`
+          );
+        }
+        return res.pdfs;
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'Error leyendo Google Drive.';
+        if (rawMsg === 'AUTH_EXPIRED') {
+          // Keep Firestore-indexed topics intact! Only mark token as expired so user can reconnect cleanly.
+          setDriveTokenExpired(true);
+          invalidateDriveAccessToken();
+          if (!silent) {
+            setDriveError(
+              'El permiso de lectura de Google Drive caducó o no se aceptó al iniciar sesión. Tus temas ya indexados siguen disponibles; pulsa «Reconectar» para actualizar.'
+            );
+          }
+        } else if (rawMsg.startsWith('DRIVE_API_DISABLED|')) {
+          const url =
+            rawMsg.split('|')[1] ||
+            'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+          setDriveEnableUrl(url);
+          if (!silent) {
+            setDriveError(
+              'La API de Google Drive aún está desactivada en tu proyecto de Google Cloud. Pulsa «Activar API Drive», dale a HABILITAR, espera 30 segundos y pulsa «Reconectar».'
+            );
+          }
+        } else if (!silent) {
+          setDriveError(rawMsg);
+        }
+        return [];
+      } finally {
+        driveSyncInFlightRef.current = false;
+        setDriveLoading(false);
+      }
+    },
+    [driveAccessToken, driveFolderId, driveFolderName, onSaveDriveTemarioIndex]
+  );
+
+  const handleSelectDriveFolder = useCallback(
+    async (folder: DriveFolderOption | null) => {
+      try {
+        if (folder) {
+          window.localStorage.setItem('plan_cnp_drive_folder_id', folder.targetId);
+          window.localStorage.setItem('plan_cnp_drive_folder_name', folder.name);
+        } else {
+          window.localStorage.removeItem('plan_cnp_drive_folder_id');
+          window.localStorage.removeItem('plan_cnp_drive_folder_name');
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+      setDriveFolderId(folder?.targetId || null);
+      setDriveFolderName(folder?.name || 'TEMARIO EDUPOL');
+      const pdfs = await refreshDrivePdfs(
+        undefined,
+        {
+          id: folder?.targetId || null,
+          name: folder?.name || 'TEMARIO EDUPOL',
+        },
+        { force: true, silent: false }
+      );
+      if (pdfs.length > 0) {
+        onToast(`${folder?.name || 'TEMARIO EDUPOL'} · ${pdfs.length} PDFs sincronizados`);
+      }
+    },
+    [refreshDrivePdfs, onToast]
+  );
+
+  // Auto-sync linked Drive folder when token becomes available (throttled ~3 min unless empty)
+  useEffect(() => {
+    if (!driveAccessToken || driveLoading) return;
+    const forceIfEmpty = driveFiles.length === 0;
+    void refreshDrivePdfs(driveAccessToken, undefined, { force: forceIfEmpty, silent: true });
+  }, [driveAccessToken]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Auto-sync linked Drive folder in background when entering Estudio -> 45 Temas (throttled ~3 min)
+  useEffect(() => {
+    if (subTab !== 'temario') return;
+    if (!driveAccessToken || driveLoading) return;
+    void refreshDrivePdfs(driveAccessToken, undefined, { force: false, silent: true });
+  }, [subTab, driveAccessToken]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Force-sync linked Drive folder whenever user presses the top header Sync button
+  useEffect(() => {
+    if (driveSyncNonce <= 0) return;
+    if (!driveAccessToken) return;
+    void refreshDrivePdfs(driveAccessToken, undefined, { force: true, silent: true });
+  }, [driveSyncNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const driveSyncStatus = useMemo(
+    () =>
+      formatDriveSyncStatus({
+        hasLinkedFolder: Boolean(driveFolderId || driveFiles.length > 0),
+        hasToken: Boolean(driveAccessToken),
+        tokenExpired: driveTokenExpired,
+        lastSyncedAtIso: driveLastSyncedAt,
+        loading: driveLoading,
+      }),
+    [driveFolderId, driveFiles.length, driveAccessToken, driveTokenExpired, driveLastSyncedAt, driveLoading]
+  );
+
+  const handlePickLocalPdfs = useCallback(() => {
+    localFilesInputRef.current?.click();
+  }, []);
+
+  const handlePickLocalFolder = useCallback(() => {
+    localFolderInputRef.current?.click();
+  }, []);
+
+  const handleLocalFilesChosen = useCallback(
+    async (ev: React.ChangeEvent<HTMLInputElement>, replaceExisting: boolean) => {
+      const files = ev.target.files;
+      const targetTema = pendingLocalTemaRef.current;
+      pendingLocalTemaRef.current = null;
+      if (!files || files.length === 0) return;
+      setLocalImporting(true);
+      setDriveError(null);
+      try {
+        const res = await importLocalPdfFolder(files, replaceExisting, targetTema?.num ?? null);
+        ev.target.value = '';
+        const skippedNotice =
+          res.skippedBankCount > 0
+            ? ` · ${res.skippedBankCount} PDF(s) de tests omitido(s) (súbelos en Banco de preguntas)`
+            : '';
+        if (res.pdfs.length === 0 && res.skippedBankCount > 0) {
+          onToast(
+            `Omitido(s) ${res.skippedBankCount} PDF(s) de tests/preguntas: súbelos en «1. PDF → Banco de preguntas».`
+          );
+          return;
+        }
+        if (res.pdfs.length === 0) {
+          onToast('No se encontraron archivos .pdf de temario en la selección.');
+          return;
+        }
+        setLocalFolderName(res.folderName);
+        setLocalPdfFiles(res.pdfs);
+        const map = buildTemaToDriveMap(res.pdfs);
+        const matchedCount = Object.keys(map).length;
+        if (targetTema) {
+          const matchedFile = map[targetTema.num];
+          if (matchedFile) {
+            setViewingPdf({
+              file: matchedFile,
+              temaNum: targetTema.num,
+              temaTitle: targetTema.title,
+            });
+            onToast(
+              `Abriendo Tema ${targetTema.num} · ${matchedCount} tema(s) de temario listos${skippedNotice}`
+            );
+            return;
+          }
+          onToast(
+            `${res.pdfs.length} PDF(s) guardados, pero ninguno coincide con Tema ${targetTema.num}.${skippedNotice}`
+          );
+          return;
+        }
+        if (res.storageWarning) {
+          onToast(res.storageWarning);
+        } else {
+          onToast(
+            `${res.folderName} · ${matchedCount} tema(s) guardados para «Ver tema»${skippedNotice}`
+          );
+        }
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : 'No se pudieron cargar los PDFs seleccionados.'
+        );
+      } finally {
+        setLocalImporting(false);
+      }
+    },
+    [onToast]
+  );
+
+  const handleRemoveLocalPdf = useCallback(
+    async (fileId: string) => {
+      const remaining = await removeLocalPdfById(fileId);
+      setLocalPdfFiles(remaining);
+      onToast('PDF quitado de la lista del temario');
+    },
+    [onToast]
+  );
+
+  const handleClearLocalFolder = useCallback(async () => {
+    await clearSavedLocalPdfs();
+    setLocalPdfFiles([]);
+    setLocalFolderName('TEMARIO EDUPOL');
+    onToast('Lista de PDFs del temario vaciada');
+  }, [onToast]);
+
+  const handleConnectDriveClick = useCallback(async () => {
+    const tok = await onConnectGoogleDrive(false);
+    if (tok) {
+      setDriveTokenExpired(false);
+      const files = await refreshDrivePdfs(tok, undefined, { force: true, silent: false });
+      if (files.length > 0) {
+        onToast(`TEMARIO EDUPOL sincronizado · ${files.length} PDFs listos`);
+      }
+    }
+  }, [onConnectGoogleDrive, refreshDrivePdfs, onToast]);
+
+  const handleGenerateFromDriveFile = useCallback(
+    async (file: DrivePdfFile, temaOverride?: number, count = 15) => {
+      const isLocal = file.source === 'local' || file.id.startsWith('local_');
+      if (!isLocal && !driveAccessToken) {
+        onToast('Conecta Google Drive o carga tu carpeta TEMARIO EDUPOL primero');
+        return;
+      }
+      const temaNum = temaOverride ?? file.matchedTema ?? 1;
+      const temaObj = TEMARIO.find((t) => t.num === temaNum);
+      const existingStems = allQuestions
+        .filter((q) => q.tema === temaNum)
+        .slice(0, 40)
+        .map((q) => q.enunciado);
+
+      setGeneratingFileId(file.id);
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        let payloadBody: Record<string, unknown>;
+        if (isLocal) {
+          const blob = await getLocalPdfBlob(file.id);
+          if (!blob) {
+            throw new Error('No se encontró el PDF local. Vuelve a cargar tu carpeta G:\\.');
+          }
+          if (blob.size > 16 * 1024 * 1024) {
+            throw new Error('Este PDF supera el límite de 16 MB para análisis automático.');
+          }
+          const pdfBase64 = await blobToBase64(blob);
+          payloadBody = {
+            fileName: file.name,
+            tema: temaNum,
+            temaTitle: temaObj?.titulo || '',
+            count,
+            existingStems,
+            pdfBase64,
+          };
+        } else {
+          headers.Authorization = `Bearer ${driveAccessToken}`;
+          payloadBody = {
+            fileId: file.id,
+            fileName: file.name,
+            tema: temaNum,
+            temaTitle: temaObj?.titulo || '',
+            count,
+            existingStems,
+          };
+        }
+
+        const resp = await fetch('/api/drive/generate-questions', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payloadBody),
+        });
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          data?: { questions?: GeneratedQuestionDraft[] };
+          error?: string;
+        };
+        if (!resp.ok || !json.ok || !json.data?.questions) {
+          throw new Error(json.error || 'No se pudieron generar preguntas para este PDF.');
+        }
+
+        const preCleaned: PreCleanedCandidate[] = json.data.questions.map((q, idx) =>
+          preCleanCandidateQuestion({
+            tempId: `drv_${idx + 1}`,
+            enunciado: q.enunciado,
+            opciones: q.opciones,
+            correcta: q.correcta,
+            temaHint: q.tema || temaNum,
+            refHint: q.ref,
+            expHint: q.exp,
+            origen: q.fuente || `PDF · ${file.name.replace(/\.pdf$/i, '').slice(0, 48)}`,
+          })
+        );
+
+        const auditResp = await fetch('/api/study/audit-import-questions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            questions: preCleaned,
+            fileName: file.name,
+            temaOverride: temaNum,
+          }),
+        });
+        const auditJson = (await auditResp.json()) as {
+          ok?: boolean;
+          data?: { auditedQuestions?: AuditedImportItemPayload[] };
+          error?: string;
+        };
+        if (!auditResp.ok || !auditJson.ok || !auditJson.data?.auditedQuestions) {
+          throw new Error(
+            auditJson.error || 'No se pudo completar la auditoría BOE 2026 de las preguntas generadas.'
+          );
+        }
+
+        const staged = buildStagedImportItems({
+          auditedItems: auditJson.data.auditedQuestions,
+          existingBank: allQuestions,
+          sourceFileName: file.name,
+          defaultOrigen: `PDF · ${file.name.replace(/\.pdf$/i, '').slice(0, 48)}`,
+        });
+
+        if (staged.length === 0) {
+          onToast('No se generaron preguntas válidas tras la auditoría BOE 2026.');
+          return;
+        }
+
+        setStagingSession({
+          items: staged,
+          fileNames: [file.name],
+          filesProcessed: 1,
+          errors: 0,
+          onAfterConfirm: (addedCount) => {
+            onMarkDriveFileProcessed(file.id, addedCount);
+          },
+        });
+        onToast(`${staged.length} preguntas auditadas (BOE 2026). Revísalas antes de importar.`);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Error generando preguntas del PDF.');
+      } finally {
+        setGeneratingFileId(null);
+      }
+    },
+    [allQuestions, driveAccessToken, onMarkDriveFileProcessed, onToast]
+  );
+
+  const handleGenerateBatchNewPdfs = useCallback(async () => {
+    if (availablePdfs.length === 0) return;
+    const unprocessed = availablePdfs.filter((f) => !processedDriveFiles[f.id]);
+    const queue = (unprocessed.length > 0 ? unprocessed : availablePdfs).slice(0, 6);
+    const collectedAudited: AuditedImportItemPayload[] = [];
+    const processedFileIds: string[] = [];
+    const processedFileNames: string[] = [];
+
+    setBatchProgress({ current: 0, total: queue.length, addedTotal: 0 });
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        const file = queue[i];
+        setBatchProgress({ current: i + 1, total: queue.length, addedTotal: collectedAudited.length });
+        const temaNum = file.matchedTema ?? 1;
+        const temaObj = TEMARIO.find((t) => t.num === temaNum);
+        const existingStems = allQuestions
+          .filter((q) => q.tema === temaNum)
+          .slice(0, 40)
+          .map((q) => q.enunciado);
+
+        try {
+          const isLocal = file.source === 'local' || file.id.startsWith('local_');
+          if (isLocal) {
+            const blob = await getLocalPdfBlob(file.id);
+            if (!blob || blob.size > 16 * 1024 * 1024) continue;
+            const multimodal = await preparePdfForMultimodalAi(blob, { maxPages: 8 });
+            const resp = await fetch('/api/study/import-bank-pdf', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...(multimodal.mode === 'pdf'
+                  ? { pdfBase64: multimodal.pdfBase64 }
+                  : { pageImages: multimodal.pageImages }),
+                fileName: file.name,
+                tema: temaNum,
+                mode: 'generate',
+                existingStems,
+              }),
+            });
+            const json = (await resp.json()) as {
+              ok?: boolean;
+              data?: { auditedQuestions?: AuditedImportItemPayload[] };
+              error?: string;
+            };
+            if (resp.ok && json.ok && json.data?.auditedQuestions) {
+              collectedAudited.push(...json.data.auditedQuestions);
+              processedFileIds.push(file.id);
+              processedFileNames.push(file.name);
+              setBatchProgress({
+                current: i + 1,
+                total: queue.length,
+                addedTotal: collectedAudited.length,
+              });
+            }
+          } else {
+            if (!driveAccessToken) continue;
+            const resp = await fetch('/api/drive/generate-questions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${driveAccessToken}`,
+              },
+              body: JSON.stringify({
+                fileId: file.id,
+                fileName: file.name,
+                tema: temaNum,
+                temaTitle: temaObj?.titulo || '',
+                count: 15,
+                existingStems,
+              }),
+            });
+            const json = (await resp.json()) as {
+              ok?: boolean;
+              data?: { questions?: GeneratedQuestionDraft[] };
+              error?: string;
+            };
+            if (resp.ok && json.ok && json.data?.questions && json.data.questions.length > 0) {
+              const preCleaned = json.data.questions.map((q, idx) =>
+                preCleanCandidateQuestion({
+                  tempId: `batch_${i}_${idx + 1}`,
+                  enunciado: q.enunciado,
+                  opciones: q.opciones,
+                  correcta: q.correcta,
+                  temaHint: q.tema || temaNum,
+                  refHint: q.ref,
+                  expHint: q.exp,
+                  origen: q.fuente || `PDF · ${file.name.replace(/\.pdf$/i, '').slice(0, 48)}`,
+                })
+              );
+              const auditResp = await fetch('/api/study/audit-import-questions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  questions: preCleaned,
+                  fileName: file.name,
+                  temaOverride: temaNum,
+                }),
+              });
+              const auditJson = (await auditResp.json()) as {
+                ok?: boolean;
+                data?: { auditedQuestions?: AuditedImportItemPayload[] };
+              };
+              if (auditResp.ok && auditJson.ok && auditJson.data?.auditedQuestions) {
+                collectedAudited.push(...auditJson.data.auditedQuestions);
+                processedFileIds.push(file.id);
+                processedFileNames.push(file.name);
+                setBatchProgress({
+                  current: i + 1,
+                  total: queue.length,
+                  addedTotal: collectedAudited.length,
+                });
+              }
+            }
+          }
+        } catch {
+          // Continue with next PDF if one fails
+        }
+      }
+
+      if (collectedAudited.length > 0) {
+        const staged = buildStagedImportItems({
+          auditedItems: collectedAudited,
+          existingBank: allQuestions,
+          sourceFileName: processedFileNames[0] || 'temario.pdf',
+        });
+        if (staged.length > 0) {
+          setStagingSession({
+            items: staged,
+            fileNames: processedFileNames,
+            filesProcessed: processedFileNames.length,
+            errors: 0,
+            onAfterConfirm: (addedCount) => {
+              processedFileIds.forEach((fid) => onMarkDriveFileProcessed(fid, addedCount));
+            },
+          });
+          onToast(`${staged.length} preguntas auditadas (BOE 2026). Revísalas antes de importar.`);
+          return;
+        }
+      }
+      onToast('No se generaron preguntas nuevas válidas desde los PDFs.');
+    } finally {
+      setBatchProgress(null);
+    }
+  }, [
+    allQuestions,
+    availablePdfs,
+    driveAccessToken,
+    onMarkDriveFileProcessed,
+    onToast,
+    processedDriveFiles,
+  ]);
+
+  const handleGenerateFromLocalPdf = useCallback(
+    async (file: File, temaNum: number, _count: number) => {
+      if (file.size > 16 * 1024 * 1024) {
+        onToast('El PDF supera los 16 MB permitidos');
+        return;
+      }
+      const existingStems = allQuestions
+        .filter((q) => q.tema === temaNum)
+        .slice(0, 35)
+        .map((q) => q.enunciado);
+
+      const multimodal = await preparePdfForMultimodalAi(file, { maxPages: 10 });
+      const resp = await fetch('/api/study/import-bank-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(multimodal.mode === 'pdf'
+            ? { pdfBase64: multimodal.pdfBase64 }
+            : { pageImages: multimodal.pageImages }),
+          fileName: file.name,
+          tema: temaNum,
+          mode: 'generate',
+          existingStems,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        data?: { auditedQuestions?: AuditedImportItemPayload[] };
+        error?: string;
+      };
+      if (!resp.ok || !json.ok || !json.data?.auditedQuestions) {
+        onToast(json.error || 'No se pudieron generar y auditar preguntas del PDF local.');
+        return;
+      }
+
+      const staged = buildStagedImportItems({
+        auditedItems: json.data.auditedQuestions,
+        existingBank: allQuestions,
+        sourceFileName: file.name,
+        defaultOrigen: `PDF · ${file.name.replace(/\.pdf$/i, '').slice(0, 48)}`,
+      });
+      if (staged.length === 0) {
+        onToast('No se generaron preguntas válidas tras la auditoría BOE 2026.');
+        return;
+      }
+
+      setStagingSession({
+        items: staged,
+        fileNames: [file.name],
+        filesProcessed: 1,
+        errors: 0,
+      });
+      onToast(`${staged.length} preguntas auditadas (BOE 2026). Revísalas antes de guardar.`);
+    },
+    [allQuestions, onToast]
+  );
+
+  const openExternalDraftInStaging = useCallback(
+    (draft: ExternalExamDraft) => {
+      const parsed = parseDraftPreguntasJson({
+        preguntasJson: draft.preguntasJson,
+        sourceFileName: draft.nombreArchivo,
+        existingBank: allQuestions,
+      });
+
+      if (parsed.parseError || parsed.items.length === 0) {
+        onToast(
+          parsed.parseError ||
+            `El borrador «${draft.nombreArchivo}» no contiene preguntas válidas para revisar.`
+        );
+        return;
+      }
+
+      setStagingSession({
+        draftId: draft.id,
+        items: parsed.items,
+        fileNames: [draft.nombreArchivo],
+        filesProcessed: 1,
+        errors: 0,
+        onAfterConfirm: async () => {
+          if (onMarkExamDraftStatus) {
+            const ok = await onMarkExamDraftStatus(draft.id, 'IMPORTADO');
+            if (!ok) {
+              onToast(
+                'Preguntas guardadas, pero no se pudo actualizar el estado del borrador en Firestore.'
+              );
+            }
+          }
+        },
+      });
+    },
+    [allQuestions, onMarkExamDraftStatus, onToast]
+  );
+
+  const handleDiscardExternalDraft = useCallback(
+    async (draft: ExternalExamDraft) => {
+      if (!onMarkExamDraftStatus) return;
+      const ok = await onMarkExamDraftStatus(draft.id, 'DESCARTADO');
+      if (ok) {
+        onToast(`Borrador «${draft.nombreArchivo}» descartado`);
+      } else {
+        onToast('No se pudo descartar el borrador en Firestore.');
+      }
+    },
+    [onMarkExamDraftStatus, onToast]
+  );
+
+  useEffect(() => {
+    if (!requestedDraftToReview) return;
+    setSubTab('banco');
+    openExternalDraftInStaging(requestedDraftToReview);
+    onClearRequestedDraft?.();
+  }, [requestedDraftToReview, openExternalDraftInStaging, onClearRequestedDraft]);
+
+  const handleConfirmStagingImport = useCallback(
+    async (selectedQuestions: StudyQuestion[]) => {
+      if (selectedQuestions.length === 0) return;
+      setStagingCommitting(true);
+      try {
+        const stampedQuestions = selectedQuestions.map((q) => ({
+          ...q,
+          auditVersion: CURRENT_AUDIT_VERSION,
+        }));
+        const res = await onAddGeneratedQuestionsBatch(stampedQuestions);
+        setLastBankPdfImport({
+          filesProcessed: stagingSession?.filesProcessed ?? 1,
+          added: res.added,
+          duplicates: res.duplicates,
+          errors: stagingSession?.errors ?? 0,
+        });
+        await stagingSession?.onAfterConfirm?.(res.added);
+        setStagingSession(null);
+        onToast(
+          `Banco actualizado (BOE 2026): +${res.added} preguntas verificadas guardadas${
+            res.duplicates > 0 ? ` (${res.duplicates} duplicadas omitidas)` : ''
+          }`
+        );
+      } catch (err) {
+        onToast(
+          err instanceof Error
+            ? err.message
+            : 'No se pudieron guardar las preguntas seleccionadas.'
+        );
+      } finally {
+        setStagingCommitting(false);
+      }
+    },
+    [onAddGeneratedQuestionsBatch, onToast, stagingSession]
+  );
+
+  const handleImportBankPdfs = useCallback(
+    async (files: FileList, temaOverride: number | null, mode: BankPdfImportMode) => {
+      const pdfFiles = Array.from(files).filter(
+        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      );
+      if (pdfFiles.length === 0) {
+        onToast('Selecciona al menos un archivo .pdf');
+        return;
+      }
+
+      setBankPdfImporting(true);
+      const collectedAudited: AuditedImportItemPayload[] = [];
+      const processedNames: string[] = [];
+      let totalErrors = 0;
+
+      try {
+        for (let i = 0; i < pdfFiles.length; i++) {
+          const file = pdfFiles[i];
+          processedNames.push(file.name);
+          setBankPdfProgress({
+            currentFile: i + 1,
+            totalFiles: pdfFiles.length,
+            fileName: file.name,
+            addedSoFar: collectedAudited.length,
+            stageLabel: 'Extrayendo texto y limpiando marcas...',
+          });
+
+          if (file.size > 16 * 1024 * 1024) {
+            totalErrors += 1;
+            onToast(`"${file.name}" supera los 16 MB permitidos`);
+            continue;
+          }
+
+          try {
+            const cleanName = file.name.replace(/\.pdf$/i, '').slice(0, 48);
+            const fallbackTema = resolveFallbackTema(temaOverride, file.name);
+            let handledLocallyWithAudit = false;
+
+            // FASE 1 + FASE 2 (Vía texto seleccionable -> pre-limpieza regex -> auditoría BOE 2026 por lotes)
+            if (mode === 'extract') {
+              try {
+                const extracted = await extractTextFromPdfFile(file);
+                if (!extracted.needsVisualOcr && extracted.text.trim().length >= 60) {
+                  const localParsed = parseTestQuestionsFromPdfText({
+                    text: extracted.text,
+                    fileName: file.name,
+                    temaOverride,
+                  });
+
+                  if (localParsed.questions.length > 0) {
+                    const preCleaned: PreCleanedCandidate[] = [];
+                    localParsed.questions.forEach((rawQ, idx) => {
+                      const opts =
+                        Array.isArray(rawQ.opciones) && rawQ.opciones.length === 3
+                          ? rawQ.opciones
+                          : typeof rawQ.opcionA === 'string' &&
+                              typeof rawQ.opcionB === 'string' &&
+                              typeof rawQ.opcionC === 'string'
+                            ? [rawQ.opcionA, rawQ.opcionB, rawQ.opcionC]
+                            : [];
+                      if (opts.length !== 3) return;
+                      const candidate = preCleanCandidateQuestion({
+                        tempId: `f${i + 1}_q${idx + 1}`,
+                        enunciado: String(rawQ.enunciado || ''),
+                        opciones: [
+                          String(opts[0] || ''),
+                          String(opts[1] || ''),
+                          String(opts[2] || ''),
+                        ],
+                        correcta: localParsed.hasAnswerKey ? (rawQ.correcta ?? null) : null,
+                        temaHint:
+                          temaOverride ??
+                          (typeof rawQ.tema === 'number' && rawQ.tema >= 1 && rawQ.tema <= 45
+                            ? rawQ.tema
+                            : localParsed.detectedTema || fallbackTema),
+                        refHint: rawQ.ref,
+                        expHint: rawQ.exp,
+                        origen: `PDF · ${cleanName}`,
+                      });
+                      if (
+                        candidate.enunciado.length >= 6 &&
+                        candidate.opciones.every((o) => o.length >= 1)
+                      ) {
+                        preCleaned.push(candidate);
+                      }
+                    });
+
+                    if (preCleaned.length > 0) {
+                      const BATCH_SIZE = 15;
+                      for (let start = 0; start < preCleaned.length; start += BATCH_SIZE) {
+                        const chunk = preCleaned.slice(start, start + BATCH_SIZE);
+                        const endIdx = Math.min(start + chunk.length, preCleaned.length);
+                        setBankPdfProgress({
+                          currentFile: i + 1,
+                          totalFiles: pdfFiles.length,
+                          fileName: file.name,
+                          addedSoFar: collectedAudited.length,
+                          stageLabel: `Auditando BOE 2026 (${start + 1}–${endIdx} de ${preCleaned.length})...`,
+                        });
+
+                        const auditResp = await fetch('/api/study/audit-import-questions', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            questions: chunk,
+                            fileName: file.name,
+                            temaOverride,
+                          }),
+                        });
+                        const auditJson = (await auditResp.json()) as {
+                          ok?: boolean;
+                          data?: { auditedQuestions?: AuditedImportItemPayload[] };
+                          error?: string;
+                        };
+                        if (!auditResp.ok || !auditJson.ok || !auditJson.data?.auditedQuestions) {
+                          throw new Error(
+                            auditJson.error ||
+                              `Error en la auditoría BOE 2026 del lote ${start + 1}–${endIdx}.`
+                          );
+                        }
+                        collectedAudited.push(...auditJson.data.auditedQuestions);
+                      }
+                      handledLocallyWithAudit = true;
+                    }
+                  }
+                }
+              } catch (localErr) {
+                // If the Gemini BOE audit endpoint itself failed, bubble up so we never bypass audit
+                if (
+                  localErr instanceof Error &&
+                  (localErr.message.includes('BOE 2026') ||
+                    localErr.message.includes('Gemini') ||
+                    localErr.message.includes('cuota'))
+                ) {
+                  throw localErr;
+                }
+                // Otherwise fall through to multimodal visual OCR + BOE 2026 audit
+              }
+            }
+
+            // FASE 1 + FASE 2 (Vía multimodal Gemini: PDF escaneado / curvas / <50 chars/pág / modo apuntes)
+            if (!handledLocallyWithAudit) {
+              setBankPdfProgress({
+                currentFile: i + 1,
+                totalFiles: pdfFiles.length,
+                fileName: file.name,
+                addedSoFar: collectedAudited.length,
+                stageLabel:
+                  mode === 'generate'
+                    ? 'Generando y auditando preguntas BOE 2026 con IA...'
+                    : 'Analizando PDF visualmente con IA (BOE 2026)...',
+              });
+
+              const multimodal = await preparePdfForMultimodalAi(file, { maxPages: 10 });
+              const existingStems = allQuestions
+                .filter((q) => (temaOverride ? q.tema === temaOverride : true))
+                .slice(0, 35)
+                .map((q) => q.enunciado);
+
+              const resp = await fetch('/api/study/import-bank-pdf', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  ...(multimodal.mode === 'pdf'
+                    ? { pdfBase64: multimodal.pdfBase64 }
+                    : { pageImages: multimodal.pageImages }),
+                  fileName: file.name,
+                  tema: temaOverride,
+                  mode,
+                  existingStems,
+                }),
+              });
+              const json = (await resp.json()) as {
+                ok?: boolean;
+                data?: {
+                  auditedQuestions?: AuditedImportItemPayload[];
+                  detectedMode?: string;
+                };
+                error?: string;
+              };
+              if (!resp.ok || !json.ok || !json.data?.auditedQuestions) {
+                throw new Error(
+                  json.error || `No se pudieron extraer y auditar preguntas de "${file.name}".`
+                );
+              }
+              collectedAudited.push(...json.data.auditedQuestions);
+            }
+          } catch (err) {
+            totalErrors += 1;
+            onToast(
+              err instanceof Error ? err.message : `Error auditando "${file.name}"`
+            );
+          }
+        }
+
+        // FASE 3 — Abrir pantalla intermedia de revisión (Staging) sin guardar nada todavía
+        if (collectedAudited.length > 0) {
+          const staged = buildStagedImportItems({
+            auditedItems: collectedAudited,
+            existingBank: allQuestions,
+            sourceFileName: processedNames[0] || 'simulacro.pdf',
+          });
+
+          if (staged.length > 0) {
+            setStagingSession({
+              items: staged,
+              fileNames: processedNames,
+              filesProcessed: pdfFiles.length,
+              errors: totalErrors,
+            });
+            onToast(
+              `${staged.length} preguntas auditadas (BOE 2026). Revísalas y pulsa «Confirmar e importar seleccionadas».`
+            );
+          } else {
+            onToast('No quedaron preguntas válidas tras la limpieza y auditoría.');
+          }
+        } else if (totalErrors === 0) {
+          onToast('No se detectaron preguntas en el PDF seleccionado.');
+        }
+      } finally {
+        setBankPdfImporting(false);
+        setBankPdfProgress(null);
+      }
+    },
+    [allQuestions, onToast]
+  );
+
+  const handleOpenTemaPdf = async (temaNum: number, temaTitle: string) => {
+    // 1. Check already-loaded PDFs first (local G:\ folder OR Google Drive) — instant & zero popup!
+    const directMatch = temaToDriveMap[temaNum];
+    if (directMatch) {
+      setViewingPdf({ file: directMatch, temaNum, temaTitle });
+      return;
+    }
+
+    // 2. If Drive token is active but files not fetched yet, refresh Drive
+    if (driveAccessToken && driveFiles.length === 0) {
+      const files = await refreshDrivePdfs(driveAccessToken, undefined, { force: true, silent: false });
+      const map = buildTemaToDriveMap(files);
+      if (map[temaNum]) {
+        setViewingPdf({ file: map[temaNum], temaNum, temaTitle });
+        return;
+      }
+    }
+
+    // 3. Open the normal multi-PDF file picker (so Windows shows TEMA 1 .pdf, TEMA 4 .pdf, etc. visibly!)
+    pendingLocalTemaRef.current = { num: temaNum, title: temaTitle };
+    onToast(
+      `Selecciona TEMA ${temaNum}.pdf (o todos con Ctrl+A) en G:\\Mi unidad\\TEMARIO EDUPOL`
+    );
+    handlePickLocalPdfs();
+  };
+
+  // Live countdown timer when quiz is active and timed
+  useEffect(() => {
+    if (!activeQuiz || activeQuiz.finished || activeQuiz.timeLimitSec <= 0) return;
+    const id = window.setInterval(() => {
+      setActiveQuiz((prev) => {
+        if (!prev || prev.finished) return prev;
+        if (prev.timeLeftSec <= 1) {
+          // Auto-finish when time runs out
+          const elapsed = Math.round((Date.now() - prev.startTime) / 1000);
+          const evaluated = evaluateStudyQuiz({
+            questions: prev.questions,
+            answers: prev.answers,
+            dudas: prev.dudas,
+            label: prev.label,
+            mode: prev.mode,
+            timeSpentSec: elapsed,
+          });
+          void onRecordQuizCompletion(evaluated);
+          return { ...prev, timeLeftSec: 0, finished: true, result: evaluated.record };
+        }
+        return { ...prev, timeLeftSec: prev.timeLeftSec - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeQuiz, onRecordQuizCompletion]);
+
+  const counts = useMemo(() => {
+    const wrongCount = allQuestions.filter((q) => Boolean(studyState.wrongMap[q.id])).length;
+    const favCount = allQuestions.filter((q) => Boolean(studyState.favMap[q.id])).length;
+    const unseenCount = allQuestions.filter((q) => !(studyState.qStats[q.id]?.seen > 0)).length;
+    return { wrongCount, favCount, unseenCount };
+  }, [allQuestions, studyState.wrongMap, studyState.favMap, studyState.qStats]);
+
+  const startQuizWithConfig = (cfg: StudyQuizConfig) => {
+    const { questions, label } = buildStudyQuizQuestions(allQuestions, cfg, studyState);
+    if (questions.length === 0) {
+      onToast('No hay preguntas disponibles para esta selección');
+      return;
+    }
+    const timeLimitSec =
+      cfg.timerMode === 'oficial'
+        ? questions.length * 30
+        : cfg.timerMode === 'custom'
+        ? Math.max(60, cfg.customMins * 60)
+        : 0;
+
+    setActiveQuiz({
+      questions,
+      answers: new Array<number | null>(questions.length).fill(null),
+      dudas: new Array<boolean>(questions.length).fill(false),
+      idx: 0,
+      mode: cfg.mode,
+      label,
+      startTime: Date.now(),
+      timeLimitSec,
+      timeLeftSec: timeLimitSec,
+      finished: false,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const recordQuizTopicTouches = useCallback(
+    (quiz: ActiveStudyQuiz) => {
+      const perTema = new Map<number, { ok: number; answered: number }>();
+      quiz.questions.forEach((q, idx) => {
+        if (q.tema === null) return;
+        const ans = quiz.answers[idx];
+        const entry = perTema.get(q.tema) || { ok: 0, answered: 0 };
+        if (ans !== null) {
+          entry.answered += 1;
+          if (ans === getCorrectOptionIndex(q.opciones)) entry.ok += 1;
+        }
+        perTema.set(q.tema, entry);
+      });
+      perTema.forEach((st, tema) => {
+        const acc = st.answered > 0 ? st.ok / st.answered : 0.7;
+        onRecordTopicTouches([tema], 'test', acc);
+      });
+    },
+    [onRecordTopicTouches]
+  );
+
+  const handleFinishQuiz = () => {
+    if (!activeQuiz || activeQuiz.finished) return;
+    const elapsed = Math.round((Date.now() - activeQuiz.startTime) / 1000);
+    const evaluated = evaluateStudyQuiz({
+      questions: activeQuiz.questions,
+      answers: activeQuiz.answers,
+      dudas: activeQuiz.dudas,
+      label: activeQuiz.label,
+      mode: activeQuiz.mode,
+      timeSpentSec: elapsed,
+    });
+    recordQuizTopicTouches(activeQuiz);
+    void onRecordQuizCompletion(evaluated);
+    setActiveQuiz((prev) =>
+      prev ? { ...prev, finished: true, result: evaluated.record } : null
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleExportJson = (data: unknown, filename: string, msg: string) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    onToast(msg);
+  };
+
+  // Per-topic stats for Temario & Stats views
+  const topicStats = useMemo(() => {
+    const map: Record<number, { totalQ: number; seen: number; ok: number }> = {};
+    for (let i = 1; i <= 45; i++) map[i] = { totalQ: 0, seen: 0, ok: 0 };
+    allQuestions.forEach((q) => {
+      if (q.tema === null) return;
+      const entry = map[q.tema];
+      if (!entry) return;
+      entry.totalQ += 1;
+      const st = studyState.qStats[q.id];
+      if (st) {
+        entry.seen += st.seen;
+        entry.ok += st.ok;
+      }
+    });
+    return map;
+  }, [allQuestions, studyState.qStats]);
+
+  // Overall study KPIs (average score strictly from general 100-question simulacros)
+  const statsSummary = useMemo(() => {
+    const simStats = computeGeneralSimulacroStats(history, studyState.cutoff);
+    const count = simStats.generalCount;
+    const avg = simStats.avgScore;
+    const best = simStats.bestScore;
+    const aptos = simStats.passedCount;
+
+    const blockAgg: Record<StudyBlockId, { c: number; w: number; t: number }> = {
+      A: { c: 0, w: 0, t: 0 },
+      B: { c: 0, w: 0, t: 0 },
+      C: { c: 0, w: 0, t: 0 },
+    };
+    history.forEach((h) => {
+      (['A', 'B', 'C'] as StudyBlockId[]).forEach((b) => {
+        const bs = h.blockStats?.[b];
+        if (bs) {
+          blockAgg[b].c += bs.c;
+          blockAgg[b].w += bs.w;
+          blockAgg[b].t += bs.t;
+        }
+      });
+    });
+
+    const weakest = TEMARIO.map((t) => {
+      const st = topicStats[t.num];
+      const pct = st.seen > 0 ? Math.round((st.ok / st.seen) * 100) : null;
+      return { ...t, ...st, pct };
+    })
+      .filter((t) => t.pct !== null && t.seen >= 1)
+      .sort((a, b) => (a.pct ?? 100) - (b.pct ?? 100))
+      .slice(0, 6);
+
+    return {
+      count,
+      topicTestsCount: simStats.topicTestsCount,
+      generalSimulacros: simStats.generalSimulacros,
+      avg,
+      best,
+      aptos,
+      blockAgg,
+      weakest,
+    };
+  }, [history, studyState.cutoff, topicStats]);
+
+  // Ebbinghaus Forgetting Curve dataset (auto-synced with weekly schedule, daily topics, tests, and PDFs)
+  const forgettingCurveDataset = useMemo(
+    () =>
+      buildForgettingCurveDataset({
+        topicTouchMap,
+        history,
+        allQuestions,
+        studyState,
+        weeklySchedule,
+        customTopics,
+        todayIso,
+      }),
+    [topicTouchMap, history, allQuestions, studyState, weeklySchedule, customTopics, todayIso]
+  );
+
+  // If a quiz is active, render StudyQuizView directly
+  if (activeQuiz) {
+    return (
+      <>
+        <StudyQuizView
+          quiz={activeQuiz}
+          cutoff={studyState.cutoff}
+          favMap={studyState.favMap}
+          wrongMap={studyState.wrongMap}
+          onSelectOption={(optIdx) => {
+            setActiveQuiz((prev) => {
+              if (!prev || prev.finished) return prev;
+              const nextAnswers = prev.answers.slice();
+              if (prev.mode === 'simulacro' && nextAnswers[prev.idx] === optIdx) {
+                nextAnswers[prev.idx] = null; // Deselect to blank in simulacro
+              } else {
+                nextAnswers[prev.idx] = optIdx;
+              }
+              return { ...prev, answers: nextAnswers };
+            });
+          }}
+          onToggleDuda={() => {
+            setActiveQuiz((prev) => {
+              if (!prev || prev.finished) return prev;
+              const next = prev.dudas.slice();
+              next[prev.idx] = !next[prev.idx];
+              return { ...prev, dudas: next };
+            });
+          }}
+          onToggleFav={(id) => {
+            onToggleFav(id);
+          }}
+          onJumpTo={(idx) => {
+            setActiveQuiz((prev) => (prev ? { ...prev, idx } : null));
+          }}
+          onFinishQuiz={handleFinishQuiz}
+          onExitQuiz={() => {
+            setEditingQuizQuestion(null);
+            setActiveQuiz(null);
+          }}
+          onMarkDominated={(id) => {
+            onMarkDominated(id);
+            onToast('Fallo marcado como dominado');
+          }}
+          onEditQuestion={(q) => setEditingQuizQuestion(q)}
+          onReportInvalidQuestion={async (question) => {
+            await onDeleteQuestion(question);
+            setActiveQuiz((prev) => {
+              if (!prev) return null;
+              const updated = removeQuestionFromActiveQuiz(prev, question.id);
+              if (!updated) {
+                return null;
+              }
+              if (updated.finished) {
+                const recalculated = evaluateStudyQuiz({
+                  questions: updated.questions,
+                  answers: updated.answers,
+                  dudas: updated.dudas,
+                  label: updated.label,
+                  mode: updated.mode,
+                  timeSpentSec: updated.result?.timeSpent ?? 0,
+                });
+                return { ...updated, result: recalculated.record };
+              }
+              return updated;
+            });
+            onToast('Pregunta reportada como inválida y eliminada de la app y del banco');
+          }}
+          onRetryFailed={() => {
+            if (!activeQuiz) return;
+            const failedQs = activeQuiz.questions.filter(
+              (q, i) =>
+                activeQuiz.answers[i] !== null &&
+                activeQuiz.answers[i] !== getCorrectOptionIndex(q.opciones)
+            );
+            if (failedQs.length === 0) return;
+            setActiveQuiz({
+              questions: failedQs,
+              answers: new Array<number | null>(failedQs.length).fill(null),
+              dudas: new Array<boolean>(failedQs.length).fill(false),
+              idx: 0,
+              mode: 'estudio',
+              label: `Repaso fallos (${failedQs.length} preg.)`,
+              startTime: Date.now(),
+              timeLimitSec: 0,
+              timeLeftSec: 0,
+              finished: false,
+            });
+          }}
+        />
+        {editingQuizQuestion && (
+          <StudyQuestionEditModal
+            question={editingQuizQuestion}
+            onSave={async (updated) => {
+              const res = await onUpdateQuestion(updated);
+              if (res.ok) {
+                setActiveQuiz((prev) => {
+                  if (!prev) return null;
+                  const nextQuestions = prev.questions.map((item) =>
+                    item.id === updated.id ? updated : item
+                  );
+                  if (prev.finished) {
+                    const recalculated = evaluateStudyQuiz({
+                      questions: nextQuestions,
+                      answers: prev.answers,
+                      dudas: prev.dudas,
+                      label: prev.label,
+                      mode: prev.mode,
+                      timeSpentSec: prev.result?.timeSpent ?? 0,
+                    });
+                    return { ...prev, questions: nextQuestions, result: recalculated.record };
+                  }
+                  return { ...prev, questions: nextQuestions };
+                });
+                onToast(
+                  res.syncedToCloud
+                    ? 'Pregunta actualizada y sincronizada'
+                    : 'Pregunta actualizada localmente'
+                );
+              }
+              return res;
+            }}
+            onClose={() => setEditingQuizQuestion(null)}
+          />
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Hidden multi-PDF picker (shows all .pdf files visibly in Windows Explorer, zero-popup, merged in IndexedDB) */}
+      <input
+        ref={localFilesInputRef}
+        type="file"
+        multiple
+        accept=".pdf,application/pdf"
+        onChange={(e) => void handleLocalFilesChosen(e, false)}
+        aria-label="Seleccionar archivos PDF de TEMARIO EDUPOL"
+        className="hidden"
+      />
+
+      {/* Hidden native folder picker for nested subfolders (merges with saved PDFs in IndexedDB so nothing is wiped) */}
+      <input
+        ref={setLocalFolderInputNode}
+        type="file"
+        multiple
+        accept=".pdf,application/pdf"
+        onChange={(e) => void handleLocalFilesChosen(e, false)}
+        aria-label="Seleccionar carpeta completa TEMARIO EDUPOL"
+        className="hidden"
+      />
+
+      {/* Temas que tocan hoy · Sacado del horario sincronizado */}
+      <section
+        aria-label="Temas que tocan hoy"
+        className="rounded-2xl bg-sky-500/[0.07] border border-sky-400/40 p-4 sm:p-5 space-y-3.5"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wider text-sky-400">
+                <CalendarCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                Temas de hoy · {todayStudyPlan.formattedDate}
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono-num text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-[#090e17]/80 border border-[#223047] text-slate-200">
+                <Clock className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                {todayStudyPlan.studyBlocks.length > 0
+                  ? `${Math.round((todayStudyPlan.totalStudyMinutes / 60) * 10) / 10} h en horario (${todayStudyPlan.doneBlocksCount}/${todayStudyPlan.studyBlocks.length} hechos)`
+                  : 'Sin bloques de estudio en horario hoy'}
+              </span>
+              <span
+                data-testid="today-read-counter"
+                className={`inline-flex items-center gap-1 font-mono-num text-[11px] font-semibold px-2 py-0.5 rounded-lg border ${
+                  todayReadCount > 0
+                    ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-300'
+                    : 'bg-[#090e17]/80 border-[#223047] text-slate-300'
+                }`}
+              >
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                {todayReadCount}/{todayStudyPlan.topicsForToday.length} temas hoy leídos · {readTopicsCount}/45
+              </span>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/35 text-sky-300">
+                Bloque {todayStudyPlan.primaryTopic.bloque} · {todayStudyPlan.primaryTopicBlockShort}
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+                Tema {todayStudyPlan.primaryTopic.num} · {todayStudyPlan.primaryTopic.titulo}
+              </h1>
+              <p className="text-xs text-slate-300">{todayStudyPlan.primaryTopic.norm}</p>
+            </div>
+
+            {todayStudyPlan.topicsForToday.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] text-slate-400">
+                  Otros temas detectados en tu horario de hoy:
+                </span>
+                {todayStudyPlan.topicsForToday.slice(1).map((extraTema) => {
+                  const hasExtraPdf = Boolean(temaToDriveMap[extraTema.num]);
+                  return (
+                    <button
+                      key={extraTema.num}
+                      type="button"
+                      onClick={() => void handleOpenTemaPdf(extraTema.num, extraTema.titulo)}
+                      aria-label={`Ver Tema ${extraTema.num} en PDF`}
+                      title="Abrir este tema en PDF"
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                        hasExtraPdf
+                          ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-200 hover:bg-emerald-400 hover:text-slate-950'
+                          : 'bg-[#090e17] border-sky-400/35 text-sky-200 hover:border-amber-400 hover:text-amber-200'
+                      }`}
+                    >
+                      <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>
+                        T{extraTema.num} · {extraTema.titulo}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label htmlFor="study-today-topic-select" className="sr-only">
+              Cambiar tema de hoy
+            </label>
+            <select
+              id="study-today-topic-select"
+              value={todayStudyPlan.primaryTopic.num}
+              onChange={(e) => onSelectDailyTopic(todayDayKey, Number(e.target.value))}
+              aria-label={`Cambiar tema asignado para ${todayStudyPlan.dayLabel}`}
+              className="min-h-[38px] max-w-[190px] rounded-xl bg-[#090e17] border border-[#223047] px-3 text-xs font-semibold text-slate-200 outline-none focus:border-sky-400 cursor-pointer"
+            >
+              {TEMARIO.map((t) => (
+                <option key={t.num} value={t.num}>
+                  T{t.num} · {t.titulo.slice(0, 26)}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() =>
+                void handleOpenTemaPdf(
+                  todayStudyPlan.primaryTopic.num,
+                  todayStudyPlan.primaryTopic.titulo
+                )
+              }
+              aria-label={`Ver Tema ${todayStudyPlan.primaryTopic.num} en PDF`}
+              className={`min-h-[38px] px-3.5 rounded-xl border font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                temaToDriveMap[todayStudyPlan.primaryTopic.num]
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
+                  : 'bg-[#090e17] border-[#223047] text-slate-100 hover:border-amber-400 hover:text-amber-300'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+              Ver tema en PDF
+            </button>
+
+            {(() => {
+              const primaryRead = isTemaRead(todayStudyPlan.primaryTopic.num);
+              return (
+                <button
+                  type="button"
+                  aria-pressed={primaryRead}
+                  data-testid="today-topic-read-toggle"
+                  onClick={() =>
+                    handleToggleTopicReadUi(
+                      todayStudyPlan.primaryTopic.num,
+                      todayStudyPlan.primaryTopic.titulo,
+                      'tema_leido',
+                      { shareWithRaul: true }
+                    )
+                  }
+                  title={
+                    primaryRead
+                      ? 'Tema marcado como leído · Pulsa de nuevo para desmarcarlo'
+                      : 'Marcar tema como leído y avisar a Raúl'
+                  }
+                  aria-label={
+                    primaryRead
+                      ? `Desmarcar Tema ${todayStudyPlan.primaryTopic.num} como leído`
+                      : `Marcar Tema ${todayStudyPlan.primaryTopic.num} leído y enviar a Raúl`
+                  }
+                  className={`min-h-[38px] px-3.5 rounded-xl border font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    primaryRead
+                      ? 'bg-emerald-400 border-emerald-300 text-slate-950 hover:bg-emerald-300'
+                      : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
+                  }`}
+                >
+                  {primaryRead ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {primaryRead ? 'Leído ✓ · Raúl' : 'Leído · Raúl'}
+                </button>
+              );
+            })()}
+
+            <button
+              type="button"
+              data-testid="today-test-config-trigger"
+              onClick={() => setShowTodayTestModal(true)}
+              className="min-h-[38px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Hacer test de hoy
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Sub-tabs: Test / Psicos / Banco / 45 Temas / Stats + Prominent Bank Counter + Top PDF Import */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div
+          role="tablist"
+          aria-label="Secciones de estudio"
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111927] border border-[#223047] overflow-x-auto max-w-full"
+        >
+          {(
+            [
+              { id: 'test', label: 'Test' },
+              { id: 'psicos', label: 'Psicos' },
+              { id: 'banco', label: 'Banco' },
+              { id: 'temario', label: '45 Temas' },
+              { id: 'stats', label: 'Stats' },
+            ] as Array<{ id: StudySubTab; label: string }>
+          ).map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              type="button"
+              aria-selected={subTab === t.id}
+              onClick={() => setSubTab(t.id)}
+              className={`min-h-[38px] px-3 sm:px-3.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                subTab === t.id
+                  ? 'bg-sky-400 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {t.id === 'psicos' && <Brain className="w-3.5 h-3.5" aria-hidden="true" />}
+              {t.label}
+              {t.id === 'banco' && pendingExamDrafts.length > 0 && (
+                <span
+                  data-testid="study-banco-tab-drafts-badge"
+                  className={`font-mono-num text-[10px] font-bold px-1.5 py-0.5 rounded-md leading-none ${
+                    subTab === 'banco'
+                      ? 'bg-slate-950 text-emerald-300'
+                      : 'bg-emerald-400 text-slate-950'
+                  }`}
+                >
+                  {pendingExamDrafts.length}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSubTab('banco')}
+            data-testid="study-bank-counter"
+            aria-label={`Banco de preguntas: ${allQuestions.length} preguntas disponibles`}
+            className="min-h-[42px] px-3.5 sm:px-4 rounded-xl bg-[#111927] border border-sky-400/40 hover:border-sky-400 transition-colors inline-flex items-center gap-2.5 cursor-pointer"
+          >
+            <span className="w-7 h-7 rounded-lg bg-sky-400/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+              <Database className="w-3.5 h-3.5 text-sky-400" />
+            </span>
+            <span className="flex items-baseline gap-1.5 text-left">
+              <span className="font-mono-num text-base font-bold text-white">
+                {allQuestions.length.toLocaleString('es-ES')}
+              </span>
+              <span className="text-xs font-semibold text-slate-200">
+                preguntas en banco
+              </span>
+              {customQuestions.length > 0 && (
+                <span className="hidden sm:inline text-[11px] font-semibold text-emerald-400">
+                  (+{customQuestions.length} propias)
+                </span>
+              )}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* SUB-TAB PSICOS: Psicotécnicos Oficiales CNP */}
+      {subTab === 'psicos' && (
+        <StudyPsicosView
+          cutoff={studyState.cutoff}
+          onPsicoFinished={(record) => onSharePsicoResult?.(record)}
+          onToast={onToast}
+        />
+      )}
+
+      {/* SUB-TAB 1: TEST / SIMULACRO CONFIGURATOR */}
+      {subTab === 'test' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 sm:p-6 space-y-5">
+            {/* Step 1: Scope */}
+            <div className="space-y-2.5">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                1. Tipo de prueba
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    { id: 'general', title: 'Simulacro General', sub: 'Ponderado 60/20/20' },
+                    { id: 'bloque', title: 'Por Bloque', sub: 'Jurídicas / Sociales / Técnicas' },
+                    { id: 'temas', title: 'Por Temas', sub: 'Elige 1 o varios (T1–T45)' },
+                    { id: 'fallos', title: 'Repaso Fallos', sub: `${counts.wrongCount} pendientes` },
+                    { id: 'favs', title: 'Favoritas', sub: `${counts.favCount} guardadas` },
+                    { id: 'novistas', title: 'No vistas', sub: `${counts.unseenCount} sin hacer` },
+                  ] as Array<{ id: StudyScope; title: string; sub: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setConfig((c) => ({ ...c, scope: item.id }))}
+                    className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
+                      config.scope === item.id
+                        ? 'bg-sky-400/15 border-sky-400 text-white'
+                        : 'bg-[#090e17] border-[#223047] text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{item.title}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">{item.sub}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Conditional Block selector */}
+            {config.scope === 'bloque' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {(['A', 'B', 'C'] as StudyBlockId[]).map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => setConfig((c) => ({ ...c, bloque: b }))}
+                    className={`rounded-xl border p-3 text-left cursor-pointer ${
+                      config.bloque === b
+                        ? 'bg-sky-400/15 border-sky-400 text-white'
+                        : 'bg-[#090e17] border-[#223047] text-slate-300'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Bloque {b} · {BLOQUE_INFO[b].short}</div>
+                    <div className="text-[11px] text-slate-400">{BLOQUE_INFO[b].range}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Conditional Multi-Topic selector */}
+            {config.scope === 'temas' && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-300">
+                    Seleccionados: {config.temas.length} tema(s)
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((c) => ({
+                          ...c,
+                          temas: TEMARIO.filter((t) => t.bloque === 'A').map((t) => t.num),
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#090e17] border border-[#223047] text-[11px] text-sky-300 cursor-pointer"
+                    >
+                      Bloque A
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((c) => ({
+                          ...c,
+                          temas: TEMARIO.filter((t) => t.bloque === 'B').map((t) => t.num),
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#090e17] border border-[#223047] text-[11px] text-emerald-300 cursor-pointer"
+                    >
+                      Bloque B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((c) => ({
+                          ...c,
+                          temas: TEMARIO.filter((t) => t.bloque === 'C').map((t) => t.num),
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#090e17] border border-[#223047] text-[11px] text-amber-300 cursor-pointer"
+                    >
+                      Bloque C
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, temas: [] }))}
+                      className="px-2.5 py-1 rounded-lg bg-[#090e17] border border-[#223047] text-[11px] text-slate-400 cursor-pointer"
+                    >
+                      Limpiar
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-1">
+                  {TEMARIO.map((t) => {
+                    const sel = config.temas.includes(t.num);
+                    return (
+                      <button
+                        key={t.num}
+                        type="button"
+                        onClick={() =>
+                          setConfig((c) => ({
+                            ...c,
+                            temas: sel
+                              ? c.temas.filter((n) => n !== t.num)
+                              : [...c.temas, t.num].sort((a, b) => a - b),
+                          }))
+                        }
+                        className={`rounded-lg border px-2.5 py-2 text-left text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                          sel
+                            ? 'bg-sky-400/15 border-sky-400 text-white'
+                            : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate">
+                          <strong>T{t.num}</strong> · {t.titulo}
+                        </span>
+                        <span className="font-mono-num text-[10px] shrink-0">
+                          {topicStats[t.num]?.totalQ || 0}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Step 2: Mode + Count + Timer */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#223047]">
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  2. Modo de corrección
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'simulacro', label: 'Simulacro DGP', sub: 'Nota al final · −0,5' },
+                      { id: 'estudio', label: 'Modo Estudio', sub: 'Feedback al instante' },
+                    ] as Array<{ id: StudyMode; label: string; sub: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, mode: m.id }))}
+                      className={`rounded-xl border p-3 text-left cursor-pointer ${
+                        config.mode === m.id
+                          ? 'bg-emerald-400/15 border-emerald-400 text-white'
+                          : 'bg-[#090e17] border-[#223047] text-slate-300'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{m.label}</div>
+                      <div className="text-[11px] text-slate-400">{m.sub}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  3. Temporizador
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'oficial', label: 'Oficial', sub: '30s/preg' },
+                      { id: 'none', label: 'Libre', sub: 'Sin límite' },
+                      { id: 'custom', label: 'Manual', sub: `${config.customMins} min` },
+                    ] as Array<{ id: StudyTimerMode; label: string; sub: string }>
+                  ).map((tm) => (
+                    <button
+                      key={tm.id}
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, timerMode: tm.id }))}
+                      className={`rounded-xl border p-2.5 text-center cursor-pointer ${
+                        config.timerMode === tm.id
+                          ? 'bg-sky-400/15 border-sky-400 text-white'
+                          : 'bg-[#090e17] border-[#223047] text-slate-300'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{tm.label}</div>
+                      <div className="text-[10px] text-slate-400">{tm.sub}</div>
+                    </button>
+                  ))}
+                </div>
+                {config.timerMode === 'custom' && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <label htmlFor="custom-timer-mins" className="text-xs text-slate-400 font-medium">
+                      Minutos del test:
+                    </label>
+                    <input
+                      id="custom-timer-mins"
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={config.customMins}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        setConfig((c) => ({
+                          ...c,
+                          customMins: Number.isFinite(val) ? Math.max(1, Math.min(180, val)) : 1,
+                        }));
+                      }}
+                      className="w-20 min-h-[36px] rounded-lg bg-[#090e17] border border-[#223047] px-2.5 text-center font-mono-num text-xs font-bold text-white outline-none focus:border-sky-400"
+                    />
+                    <span className="text-xs text-slate-400">min</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                4. Número de preguntas
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {[10, 20, 50, 100, 0].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    aria-pressed={!customCountMode && config.count === n}
+                    onClick={() => {
+                      setCustomCountMode(false);
+                      setCustomCountError(null);
+                      setConfig((c) => ({ ...c, count: n }));
+                    }}
+                    className={`min-h-[38px] px-4 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
+                      !customCountMode && config.count === n
+                        ? 'bg-sky-400 border-sky-400 text-slate-950'
+                        : 'bg-[#090e17] border-[#223047] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {n === 0 ? 'Todas' : `${n} preg.`}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  aria-pressed={customCountMode}
+                  onClick={() => {
+                    setCustomCountMode(true);
+                    setCustomCountError(null);
+                    const parsed = parseInt(customCountInput, 10);
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      setConfig((c) => ({ ...c, count: parsed }));
+                    }
+                  }}
+                  className={`min-h-[38px] px-4 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
+                    customCountMode
+                      ? 'bg-sky-400 border-sky-400 text-slate-950'
+                      : 'bg-[#090e17] border-[#223047] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {customCountMode && config.count > 0
+                    ? `Personalizado (${config.count})`
+                    : 'Personalizado'}
+                </button>
+              </div>
+              {customCountMode && (
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <label
+                    htmlFor="custom-question-count"
+                    className="text-xs text-slate-300 font-medium"
+                  >
+                    Elige cuántas preguntas quieres:
+                  </label>
+                  <input
+                    id="custom-question-count"
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={Math.max(1, allQuestions.length)}
+                    value={customCountInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCustomCountInput(raw);
+                      setCustomCountError(null);
+                      const parsed = parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        setConfig((c) => ({ ...c, count: parsed }));
+                      }
+                    }}
+                    placeholder="Ej. 15"
+                    className="w-24 min-h-[38px] rounded-xl bg-[#090e17] border border-sky-400/60 px-3 text-center font-mono-num text-xs font-bold text-white outline-none focus:border-sky-400"
+                  />
+                  <span className="text-[11px] text-slate-400">
+                    preguntas (banco actual: {allQuestions.length})
+                  </span>
+                  {customCountError && (
+                    <p role="alert" className="w-full text-xs text-rose-400 font-medium">
+                      {customCountError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (customCountMode) {
+                  const parsed = parseInt(customCountInput, 10);
+                  if (!Number.isFinite(parsed) || parsed < 1) {
+                    setCustomCountError('Introduce un número válido de preguntas (mínimo 1).');
+                    return;
+                  }
+                  setCustomCountError(null);
+                  startQuizWithConfig({ ...config, count: parsed });
+                  return;
+                }
+                startQuizWithConfig(config);
+              }}
+              className="w-full min-h-[48px] rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Play className="w-4 h-4" /> Comenzar test ahora
+            </button>
+          </section>
+
+          {/* Right Column: Official Paper Simulacro PDF Generator */}
+          <div className="lg:col-span-4">
+            <StudyPaperSimulacroCard
+              allQuestions={allQuestions}
+              customQuestionsCount={customQuestions.length}
+              studyState={studyState}
+              onConsumePrintableSimNumber={onConsumePrintableSimNumber}
+              onSetPrintableSimCounter={onSetPrintableSimCounter}
+              onPreviewGeneratedPdf={(pdfBytes, fileName, subtitle) => {
+                setViewingPdf({
+                  file: {
+                    id: `generated_simulacro_${Date.now()}`,
+                    name: fileName,
+                    mimeType: 'application/pdf',
+                    matchedTema: null,
+                    source: 'local',
+                  },
+                  temaNum: null,
+                  temaTitle: subtitle,
+                  directPdfBytes: pdfBytes,
+                });
+              }}
+              onToast={onToast}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Ebbinghaus Forgetting Curve (visible right on the main Estudio Test tab) */}
+      {subTab === 'test' && (
+        <StudyForgettingCurveCard
+          dataset={forgettingCurveDataset}
+          todayTopicNum={todayStudyPlan.primaryTopic.num}
+          onPracticeTopic={(temaNum) =>
+            startQuizWithConfig({ ...config, scope: 'temas', temas: [temaNum], count: 0 })
+          }
+          onMarkTopicReviewed={(temaNum) => {
+            recordTopicTouches([temaNum], 'manual', 0.85);
+            onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
+          }}
+          onResetToZero={onResetTopicTouches}
+        />
+      )}
+
+      {/* SUB-TAB 2: BANCO + DRIVE AUTO-QUIZ IA + IMPORTADOR (solo bloque 1. PDF -> Banco) */}
+      {subTab === 'banco' && (
+        <div className="space-y-5">
+          {/* Bandeja de borradores auditados en segundo plano (Google Apps Script) */}
+          {pendingExamDrafts.length > 0 && (
+            <section
+              data-testid="banco-pending-drafts-card"
+              className="rounded-2xl bg-[#111927] border border-emerald-400/45 p-4 sm:p-5 space-y-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0">
+                    <FileCheck2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-sm sm:text-base font-bold text-white">
+                      PDFs auditados pendientes de revisión ({pendingExamDrafts.length})
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Analizados automáticamente en segundo plano · Revisa en Staging antes de guardar en el banco definitivo
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono-num text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-300">
+                  Auditoría {CURRENT_AUDIT_VERSION}
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                {pendingExamDrafts.map((draft) => {
+                  const isUpdating = updatingDraftId === draft.id;
+                  return (
+                    <div
+                      key={draft.id}
+                      data-testid={`banco-draft-row-${draft.id}`}
+                      className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="text-sm font-bold text-white break-words">
+                          PDF listo para revisión: {draft.nombreArchivo}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono-num">
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 font-semibold">
+                            {draft.resumen.verdes} verdes
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/35 text-amber-300 font-semibold">
+                            {draft.resumen.amarillas} amarillas
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-400/35 text-rose-300 font-semibold">
+                            {draft.resumen.rojas} rojas
+                          </span>
+                          <span className="text-slate-400 text-[11px]">
+                            · {draft.resumen.total} preguntas · {formatDraftFechaAnalisis(draft.fechaAnalisis)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => openExternalDraftInStaging(draft)}
+                          data-testid={`banco-draft-review-${draft.id}`}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <FileCheck2 className="w-3.5 h-3.5" />
+                          Revisar e importar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => void handleDiscardExternalDraft(draft)}
+                          data-testid={`banco-draft-discard-${draft.id}`}
+                          className="min-h-[38px] px-3 rounded-xl bg-[#111927] border border-[#223047] hover:border-rose-400/60 disabled:opacity-50 text-slate-300 hover:text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          {isUpdating ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                          Descartar
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          <StudyPdfDualUploader
+            mode="bank"
+            totalQuestions={allQuestions.length}
+            customQuestionsCount={customQuestions.length}
+            bankImporting={bankPdfImporting}
+            bankProgress={bankPdfProgress}
+            lastBankImport={lastBankPdfImport}
+            temarioPdfCount={localPdfFiles.length}
+            temarioPdfs={availablePdfs}
+            temaToDriveMap={temaToDriveMap}
+            localImporting={localImporting}
+            onImportBankPdfs={handleImportBankPdfs}
+            onPickTemarioPdfs={handlePickLocalPdfs}
+            onPickTemarioFolder={handlePickLocalFolder}
+            onRemoveTemarioPdf={handleRemoveLocalPdf}
+            onClearTemarioPdfs={handleClearLocalFolder}
+            onOpenTemaPdf={(num, title) => void handleOpenTemaPdf(num, title)}
+            onOpenBankTab={() => setSubTab('banco')}
+            onOpenTemarioTab={() => setSubTab('temario')}
+          />
+
+          <StudyBankView
+            allQuestions={allQuestions}
+            customQuestionsCount={customQuestions.length}
+            onAddSingle={onAddSingleQuestion}
+            onImportUniversal={onImportUniversalText}
+            onUpdateQuestion={onUpdateQuestion}
+            onBatchUpdateQuestions={onBatchUpdateQuestions}
+            onDeleteQuestion={onDeleteQuestion}
+            onClearQuestionBank={onClearQuestionBank}
+            onApplyBankReaudit={onApplyBankReaudit}
+            autoReaudit={autoReaudit}
+            onExportBackup={() =>
+              handleExportJson(
+                onBuildFullBackupPayload(),
+                `edupol_backup_${new Date().toISOString().slice(0, 10)}.json`,
+                'Copia completa de Estudio descargada'
+              )
+            }
+            onExportCustomBank={() =>
+              handleExportJson(
+                customQuestions,
+                `edupol_banco_${new Date().toISOString().slice(0, 10)}.json`,
+                'Banco de preguntas exportado'
+              )
+            }
+            onToast={onToast}
+            driveSyncSlot={
+              <StudyDriveSyncPanel
+                driveAccessToken={driveAccessToken}
+                authLoading={authLoading}
+                driveFiles={availablePdfs}
+                localPdfCount={localPdfFiles.length}
+                localFolderName={localFolderName}
+                localImporting={localImporting}
+                driveFolderId={driveFolderId}
+                driveFolderName={driveFolderName}
+                driveRootFolders={driveRootFolders}
+                driveScannedFoldersCount={driveScannedFoldersCount}
+                driveLoading={driveLoading}
+                driveError={driveError}
+                driveEnableUrl={driveEnableUrl}
+                processedDriveFiles={processedDriveFiles}
+                generatingFileId={generatingFileId}
+                batchProgress={batchProgress}
+                onConnectDrive={handleConnectDriveClick}
+                onRefreshDrive={async () => {
+                  await refreshDrivePdfs(undefined, undefined, { force: true, silent: false });
+                }}
+                onSelectDriveFolder={handleSelectDriveFolder}
+                onPickLocalPdfs={handlePickLocalPdfs}
+                onPickLocalFolder={handlePickLocalFolder}
+                onClearLocalFolder={handleClearLocalFolder}
+                onGenerateFromDriveFile={handleGenerateFromDriveFile}
+                onGenerateBatchNewPdfs={handleGenerateBatchNewPdfs}
+                onGenerateFromLocalPdf={handleGenerateFromLocalPdf}
+                onOpenPdfViewer={(file, temaNum) => {
+                  const tObj = TEMARIO.find((t) => t.num === temaNum);
+                  setViewingPdf({ file, temaNum, temaTitle: tObj?.titulo || '' });
+                }}
+              />
+            }
+          />
+        </div>
+      )}
+
+      {/* SUB-TAB 3: 45 TEMAS OFICIALES BOE 2026 + VER TEMA PDF DRIVE / LOCAL G:\ (solo bloque 2. PDFs del Temario) */}
+      {subTab === 'temario' && (
+        <div className="space-y-4">
+          <StudyPdfDualUploader
+            mode="temario"
+            totalQuestions={allQuestions.length}
+            customQuestionsCount={customQuestions.length}
+            bankImporting={bankPdfImporting}
+            bankProgress={bankPdfProgress}
+            lastBankImport={lastBankPdfImport}
+            temarioPdfCount={localPdfFiles.length}
+            temarioPdfs={availablePdfs}
+            temaToDriveMap={temaToDriveMap}
+            localImporting={localImporting}
+            onImportBankPdfs={handleImportBankPdfs}
+            onPickTemarioPdfs={handlePickLocalPdfs}
+            onPickTemarioFolder={handlePickLocalFolder}
+            onRemoveTemarioPdf={handleRemoveLocalPdf}
+            onClearTemarioPdfs={handleClearLocalFolder}
+            onOpenTemaPdf={(num, title) => void handleOpenTemaPdf(num, title)}
+            onOpenBankTab={() => setSubTab('banco')}
+            onOpenTemarioTab={() => setSubTab('temario')}
+          />
+
+          {/* TEMARIO EDUPOL Status Strip (Zero-Popup Local G:\ Folder + Google Drive Cloud Auto-Sync) */}
+          <div className="rounded-2xl bg-[#111927] border border-sky-400/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+              <FolderOpen className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="text-slate-300">
+                {availablePdfs.length > 0 || driveFolderId ? (
+                  <>
+                    Carpeta{' '}
+                    <strong className="text-white">
+                      {driveFiles.length > 0 || driveFolderId
+                        ? driveFolderName || 'TEMARIO EDUPOL'
+                        : `${localFolderName} (Local G:\\)`}
+                    </strong>{' '}
+                    lista ·{' '}
+                    <strong className="text-emerald-400" data-testid="temario-ready-count">
+                      {Object.keys(temaToDriveMap).length}/45 temas listos
+                    </strong>{' '}
+                    · <span className="text-slate-400" data-testid="temario-read-count">{readTopicsCount}/45 leídos</span>
+                  </>
+                ) : (
+                  <>
+                    Selecciona tus PDFs de <strong className="text-white">G:\Mi unidad\TEMARIO EDUPOL</strong> (puedes elegir varios con Ctrl+A, sin popup y offline) o conecta Google Drive para abrir cada tema con «Ver tema».
+                  </>
+                )}
+              </span>
+
+              {driveSyncStatus.mode === 'syncing' && (
+                <span
+                  data-testid="drive-sync-status-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-300 text-[11px] font-semibold"
+                >
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  {driveSyncStatus.label}
+                </span>
+              )}
+              {driveSyncStatus.mode === 'active' && (
+                <span
+                  data-testid="drive-sync-status-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-[11px] font-semibold font-mono-num"
+                >
+                  {driveSyncStatus.label}
+                </span>
+              )}
+              {driveSyncStatus.mode === 'reconnect' && (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={() => void handleConnectDriveClick()}
+                  data-testid="drive-sync-status-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-semibold transition-colors cursor-pointer"
+                >
+                  {driveSyncStatus.label}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={localImporting}
+                onClick={handlePickLocalPdfs}
+                className="min-h-[36px] px-3.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                {localPdfFiles.length > 0 ? 'Añadir PDFs (G:\\)' : 'Seleccionar PDFs (G:\\)'}
+              </button>
+              <button
+                type="button"
+                disabled={localImporting}
+                onClick={handlePickLocalFolder}
+                title="Importa subcarpetas enteras (en Windows las carpetas no muestran los archivos sueltos, solo pulsa Subir)"
+                className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-emerald-400 disabled:opacity-50 text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <FolderInput className="w-3.5 h-3.5 text-emerald-400" />
+                Carpeta entera
+              </button>
+              {driveAccessToken ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={driveLoading}
+                    onClick={() =>
+                      void refreshDrivePdfs(undefined, undefined, { force: true, silent: false })
+                    }
+                    className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${driveLoading ? 'animate-spin' : ''}`} />
+                    Actualizar Drive
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('banco')}
+                    className="min-h-[36px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Cambiar carpeta
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={() => void handleConnectDriveClick()}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-sky-400 text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-2 shrink-0 cursor-pointer"
+                >
+                  <svg width="14" height="14" viewBox="0 0 48 48" aria-hidden="true">
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                  </svg>
+                  {driveFolderId ? 'Actualizar Drive' : 'Drive nube'}
+                </button>
+              )}
+            </div>
+          </div>
+          {driveError && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <span>{driveError}</span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {driveEnableUrl && (
+                  <a
+                    href={driveEnableUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-[11px]"
+                  >
+                    Activar API Drive →
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleConnectDriveClick()}
+                  className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-[11px] cursor-pointer"
+                >
+                  Reconectar
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl bg-[#111927] border border-[#223047] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={temarioSearch}
+                onChange={(e) => setTemarioSearch(e.target.value)}
+                placeholder="Filtrar entre los 45 temas oficiales BOE 2026..."
+                aria-label="Buscar tema oficial"
+                className="w-full min-h-[40px] pl-8 pr-3 rounded-xl bg-[#090e17] border border-[#223047] text-xs text-white outline-none focus:border-sky-400"
+              />
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#090e17] border border-[#223047]">
+              {(['ALL', 'A', 'B', 'C'] as const).map((b) => (
+                <button
+                  key={b}
+                  type="button"
+                  onClick={() => setTemarioBlock(b)}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                    temarioBlock === b ? 'bg-sky-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {b === 'ALL' ? 'Todos (45)' : `Bloque ${b}`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {TEMARIO.filter((t) => {
+              if (temarioBlock !== 'ALL' && t.bloque !== temarioBlock) return false;
+              const q = temarioSearch.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                `tema ${t.num} ${t.titulo} ${t.norm}`.toLowerCase().includes(q)
+              );
+            }).map((t) => {
+              const st = topicStats[t.num];
+              const pct = st.seen > 0 ? Math.round((st.ok / st.seen) * 100) : null;
+              const pdfMatch = temaToDriveMap[t.num];
+              return (
+                <article
+                  key={t.num}
+                  className="rounded-xl bg-[#111927] border border-[#223047] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-mono-num font-bold text-sky-400">Tema {t.num}</span>
+                      <span className="text-slate-500">·</span>
+                      <span className="text-slate-400">Bloque {t.bloque}</span>
+                      <span className="text-slate-500">·</span>
+                      <span className="font-mono-num text-slate-300">{st.totalQ} preg.</span>
+                      {pct !== null && (
+                        <span
+                          className={`font-mono-num font-bold ${
+                            pct >= 70 ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          · {pct}% ok
+                        </span>
+                      )}
+                      {pdfMatch && (
+                        <span className="text-emerald-400 font-semibold">
+                          · {pdfMatch.source === 'local' ? 'PDF Local' : 'PDF Drive'}
+                        </span>
+                      )}
+                    </div>
+                    <h3 className="text-sm font-bold text-white leading-snug">{t.titulo}</h3>
+                    <p className="text-[11px] text-slate-400 truncate">{t.norm}</p>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenTemaPdf(t.num, t.titulo)}
+                      className={`flex-1 min-h-[38px] px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                        pdfMatch
+                          ? 'bg-emerald-500/12 border-emerald-400/45 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
+                          : 'bg-[#090e17] border-[#223047] text-slate-200 hover:border-amber-400 hover:text-amber-300'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" /> PDF
+                    </button>
+                    {(() => {
+                      const topicRead = isTemaRead(t.num);
+                      return (
+                        <button
+                          type="button"
+                          aria-pressed={topicRead}
+                          data-testid={`tema-read-toggle-${t.num}`}
+                          title={
+                            topicRead
+                              ? 'Tema marcado como leído · Pulsa de nuevo para desmarcarlo'
+                              : 'Marcar tema como leído'
+                          }
+                          onClick={() =>
+                            handleToggleTopicReadUi(t.num, t.titulo, 'tema_leido')
+                          }
+                          className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                            topicRead
+                              ? 'bg-emerald-400 border-emerald-300 text-slate-950 hover:bg-emerald-300'
+                              : 'bg-[#090e17] border-[#223047] text-slate-300 hover:border-emerald-400 hover:text-emerald-300'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {topicRead ? 'Leído ✓' : 'Leído'}
+                        </button>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startQuizWithConfig({
+                          ...config,
+                          scope: 'temas',
+                          temas: [t.num],
+                          count: 0,
+                        })
+                      }
+                      className="flex-1 min-h-[38px] px-2.5 rounded-xl bg-[#090e17] border border-[#223047] hover:border-sky-400 text-sky-400 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      Test <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: ESTADÍSTICAS ESTUDIO */}
+      {subTab === 'stats' && (
+        <div className="space-y-5">
+          {/* Curva del Olvido también accesible desde Stats */}
+          <StudyForgettingCurveCard
+            dataset={forgettingCurveDataset}
+            todayTopicNum={todayStudyPlan.primaryTopic.num}
+            onPracticeTopic={(temaNum) =>
+              startQuizWithConfig({ ...config, scope: 'temas', temas: [temaNum], count: 0 })
+            }
+            onMarkTopicReviewed={(temaNum) => {
+              recordTopicTouches([temaNum], 'manual', 0.85);
+              onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
+            }}
+            onResetToZero={onResetTopicTouches}
+          />
+
+          {/* Top KPI Row + Cutoff Editor */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-2xl font-bold text-white">
+                  Evolución simulacros generales 100p vs corte ({studyState.cutoff.toFixed(2)})
+                </h2>
+                <span className="text-xs font-mono-num text-emerald-400 font-semibold">
+                  {statsSummary.aptos}/{statsSummary.count} aptos
+                  {statsSummary.topicTestsCount > 0 ? ` · ${statsSummary.topicTestsCount} test por temas aparte` : ''}
+                </span>
+              </div>
+
+              {statsSummary.generalSimulacros.length === 0 ? (
+                <p className="text-xs text-slate-400 py-8 text-center">
+                  Completa tu primer simulacro general de 100 preguntas para ver tu nota media y evolución frente a la nota de corte. Los tests por temas no alteran esta media.
+                </p>
+              ) : (
+                (() => {
+                  const pts = statsSummary.generalSimulacros.slice(0, 15).reverse();
+                  const left = 28;
+                  const right = 340;
+                  const top = 12;
+                  const bottom = 104;
+                  const cutoffY = bottom - (studyState.cutoff / 10) * (bottom - top);
+                  const coords = pts.map((h, i) => {
+                    const x =
+                      pts.length === 1
+                        ? (left + right) / 2
+                        : left + (i / (pts.length - 1)) * (right - left);
+                    const y = bottom - (Math.max(0, Math.min(10, h.score)) / 10) * (bottom - top);
+                    return { x, y, score: h.score, label: h.label };
+                  });
+                  return (
+                    <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
+                      <svg viewBox="0 0 360 120" className="w-full h-36 block" aria-label="Gráfica evolución de notas Edupol">
+                        <line
+                          x1={left}
+                          y1={cutoffY}
+                          x2={right}
+                          y2={cutoffY}
+                          stroke="#f59e0b"
+                          strokeDasharray="4,3"
+                          strokeWidth="1.4"
+                        />
+                        <text x="4" y={cutoffY + 3} fill="#fbbf24" fontSize="9" fontWeight="700">
+                          {studyState.cutoff.toFixed(1)}
+                        </text>
+                        <text x="4" y={top + 4} fill="#64748b" fontSize="9">
+                          10
+                        </text>
+                        <text x="8" y={bottom} fill="#64748b" fontSize="9">
+                          0
+                        </text>
+                        {coords.length > 1 && (
+                          <polyline
+                            fill="none"
+                            stroke="#38bdf8"
+                            strokeWidth="2.4"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            points={coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')}
+                          />
+                        )}
+                        {coords.map((c, idx) => (
+                          <circle
+                            key={idx}
+                            cx={c.x}
+                            cy={c.y}
+                            r="4"
+                            fill={c.score >= studyState.cutoff ? '#34d399' : '#f87171'}
+                            stroke="#090e17"
+                            strokeWidth="1.6"
+                          />
+                        ))}
+                      </svg>
+                    </div>
+                  );
+                })()
+              )}
+            </section>
+
+            <section className="lg:col-span-4 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
+              <h3 className="font-display text-xl font-bold text-white">Nota de corte objetivo</h3>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const v = parseFloat(cutoffInput);
+                  if (!Number.isFinite(v) || v < 1 || v > 10) return;
+                  onSetCutoff(v);
+                  onToast(`Nota de corte fijada en ${v.toFixed(2)}`);
+                }}
+                className="flex items-center gap-2"
+              >
+                <label htmlFor="cutoff-input" className="sr-only">
+                  Nota de corte objetivo
+                </label>
+                <input
+                  id="cutoff-input"
+                  type="number"
+                  step="0.05"
+                  min="1"
+                  max="10"
+                  value={cutoffInput}
+                  onChange={(e) => setCutoffInput(e.target.value)}
+                  className="w-24 min-h-[40px] rounded-xl bg-[#090e17] border border-[#223047] px-3 text-center font-mono-num text-sm font-bold text-white outline-none focus:border-amber-400"
+                />
+                <button
+                  type="submit"
+                  className="flex-1 min-h-[40px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  Guardar corte
+                </button>
+              </form>
+
+              <div className="space-y-2.5 pt-2 border-t border-[#223047]">
+                <div className="text-xs font-bold text-slate-300">Precisión por bloque</div>
+                {(['A', 'B', 'C'] as StudyBlockId[]).map((b) => {
+                  const st = statsSummary.blockAgg[b];
+                  const answered = st.c + st.w;
+                  const pct = answered > 0 ? Math.round((st.c / answered) * 100) : 0;
+                  return (
+                    <div key={b} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-300">Bloque {b} ({BLOQUE_INFO[b].short})</span>
+                        <span className="font-mono-num font-bold text-sky-400">
+                          {answered > 0 ? `${pct}%` : '—'}
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[#090e17] overflow-hidden">
+                        <div className="h-full bg-sky-400 rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+
+          {/* Weakest Topics + History */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <section className="lg:col-span-5 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3">
+              <div className="flex items-center gap-2 text-amber-400">
+                <BookOpen className="w-4 h-4" />
+                <h3 className="font-display text-xl font-bold text-white">Temas a reforzar</h3>
+              </div>
+              {statsSummary.weakest.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4">
+                  A medida que respondas preguntas verás aquí tus temas con menor porcentaje de acierto.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {statsSummary.weakest.map((t) => (
+                    <div
+                      key={t.num}
+                      className="rounded-xl bg-[#090e17] border border-[#223047] p-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate">
+                          T{t.num} · {t.titulo}
+                        </div>
+                        <div className="text-[11px] font-mono-num text-amber-300">
+                          {t.pct}% acierto ({t.ok}/{t.seen})
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          startQuizWithConfig({ ...config, scope: 'temas', temas: [t.num], count: 0 })
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-[#172234] text-sky-300 text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Repasar
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="lg:col-span-7 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3">
+              <h3 className="font-display text-xl font-bold text-white">
+                Historial de tests ({history.length})
+              </h3>
+              {history.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4">
+                  Aún no hay simulacros registrados.
+                </p>
+              ) : (
+                <div className="divide-y divide-[#223047]">
+                  {history.slice(0, 20).map((h) => {
+                    const ok = h.score >= studyState.cutoff;
+                    return (
+                      <div
+                        key={h.id}
+                        className="py-3 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-white truncate">{h.label}</div>
+                          <div className="font-mono-num text-[11px] text-slate-400 mt-0.5">
+                            {h.date.slice(0, 10)} · {h.correct} ok / {h.wrong} fallos / {h.blank} bl.
+                            {h.dudaCount > 0 ? ` · Sin dudas: ${h.scoreNoDudas.toFixed(2)}` : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`font-mono-num text-sm font-bold ${
+                              ok ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {h.score.toFixed(2)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onDeleteHistoryRecord(h.id);
+                              onToast('Registro de test eliminado');
+                            }}
+                            aria-label={`Eliminar test ${h.label}`}
+                            className="p-1.5 text-slate-500 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+      {/* In-App PDF Viewer Modal for TEMARIO EDUPOL & Generated Simulacros (with Fullscreen) */}
+      {viewingPdf && (
+        <StudyPdfViewerModal
+          file={viewingPdf.file}
+          temaNum={viewingPdf.temaNum}
+          temaTitle={viewingPdf.temaTitle}
+          accessToken={driveAccessToken}
+          generating={generatingFileId === viewingPdf.file.id}
+          isTopicRead={viewingPdf.temaNum !== null ? isTemaRead(viewingPdf.temaNum) : false}
+          directPdfBytes={viewingPdf.directPdfBytes ?? null}
+          onGenerateMoreQuestions={
+            viewingPdf.directPdfBytes
+              ? undefined
+              : () =>
+                  void handleGenerateFromDriveFile(
+                    viewingPdf.file,
+                    viewingPdf.temaNum ?? undefined,
+                    15
+                  )
+          }
+          onMarkTopicRead={
+            viewingPdf.temaNum !== null && !viewingPdf.directPdfBytes
+              ? () => {
+                  const tNum = viewingPdf.temaNum!;
+                  const tTitle = viewingPdf.temaTitle || `Tema ${tNum}`;
+                  handleToggleTopicReadUi(tNum, tTitle, 'tema_leido', {
+                    shareWithRaul: true,
+                    closePdfOnMark: false,
+                  });
+                }
+              : undefined
+          }
+          onReconnectDrive={() => void handleConnectDriveClick()}
+          onClose={() => setViewingPdf(null)}
+        />
+      )}
+
+      {/* Quick configurator modal for "Hacer test de hoy" */}
+      {showTodayTestModal && (() => {
+        const topicNums = todayStudyPlan.topicsForToday.map((t) => t.num);
+        const topicSet = new Set(topicNums);
+        const availableCount = allQuestions.filter(
+          (q) => q.bloque === 'TEORIA' && q.tema !== null && topicSet.has(q.tema)
+        ).length;
+        const topicTitle =
+          todayStudyPlan.topicsForToday.length > 1
+            ? todayStudyPlan.topicsForToday.map((t) => `Tema ${t.num}`).join(' + ') +
+              ` · ${todayStudyPlan.primaryTopic.titulo}`
+            : `Tema ${todayStudyPlan.primaryTopic.num} · ${todayStudyPlan.primaryTopic.titulo}`;
+        return (
+          <TodayTestConfigModal
+            topicTitle={topicTitle}
+            availableCount={availableCount}
+            onClose={() => setShowTodayTestModal(false)}
+            onStart={({ count, timed, minutes }) => {
+              setShowTodayTestModal(false);
+              const nextCfg: StudyQuizConfig = {
+                ...config,
+                scope: 'temas',
+                temas: topicNums,
+                count,
+                timerMode: timed ? 'custom' : 'none',
+                customMins: minutes,
+              };
+              setConfig(nextCfg);
+              startQuizWithConfig(nextCfg);
+            }}
+          />
+        );
+      })()}
+
+      {/* Phase 3: Staging Review Modal before saving audited PDF questions into the bank */}
+      {stagingSession && (
+        <StudyImportStagingModal
+          items={stagingSession.items}
+          existingBank={allQuestions}
+          fileNames={stagingSession.fileNames}
+          committing={stagingCommitting}
+          onUpdateItems={(next) =>
+            setStagingSession((prev) => (prev ? { ...prev, items: next } : null))
+          }
+          onConfirmImport={handleConfirmStagingImport}
+          onDiscardDraft={
+            stagingSession.draftId && onMarkExamDraftStatus
+              ? async () => {
+                  const targetId = stagingSession.draftId!;
+                  const ok = await onMarkExamDraftStatus(targetId, 'DESCARTADO');
+                  if (ok) {
+                    setStagingSession(null);
+                    onToast('Borrador marcado como descartado');
+                  } else {
+                    onToast('No se pudo actualizar el estado del borrador en Firestore');
+                  }
+                }
+              : undefined
+          }
+          discardingDraft={Boolean(
+            stagingSession.draftId && updatingDraftId === stagingSession.draftId
+          )}
+          onCancel={() => {
+            if (!stagingCommitting) {
+              setStagingSession(null);
+              onToast('Importación cancelada · No se guardó ninguna pregunta en el banco');
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+};
